@@ -72,7 +72,7 @@
  * handles `setVolume`, `setMute`, `setScaleLocally`, `setSynth`,
  * `showVirtualKeyboard`, `setUseCssScaling`, `setAntiAliasing`,
  * `setUseBrowserCursors`, `setRawPointerMotion`, `setMacCmdAsCtrl`,
- * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setTrackpadSpeed`,
+ * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setTrackpadSpeed`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
@@ -139,7 +139,7 @@ import { workersBlocked } from './lib/worker-block.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders, sessionTokenProtocols } from './lib/session-token.ts';
 import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
-import { storageKeyForServerKey, resolveSpec, resolveBoolean, isEncoderBackends, tenBitStream, HIDPI_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC } from './lib/conditional-settings.ts';
+import { storageKeyForServerKey, resolveSpec, resolveBoolean, isEncoderBackends, tenBitStream, HIDPI_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC, MAC_OPTION_AS_ALT_SPEC } from './lib/conditional-settings.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isMacDesktop, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
@@ -945,6 +945,18 @@ let keyboardKeysOnly = false;
 function applyKeyboardKeysOnly(): void {
     if (window.webrtcInput && typeof window.webrtcInput.setKeysOnly === 'function') {
         window.webrtcInput.setKeysOnly(keyboardKeysOnly);
+    }
+}
+/**
+ * Whether a macOS Option key is sent as Alt, resolved off the shared ladder
+ * on every settings payload, then updated by a dashboard pick (persisted) or a
+ * server-pushed value (not persisted).
+ */
+let macOptionAsAlt = false;
+/** Applies the Option-as-Alt setting to the input handler. */
+function applyMacOptionAsAlt(): void {
+    if (window.webrtcInput && typeof window.webrtcInput.setMacOptionAsAlt === 'function') {
+        window.webrtcInput.setMacOptionAsAlt(macOptionAsAlt);
     }
 }
 /**
@@ -1863,6 +1875,18 @@ function resolvedMacCtrlClickAsRightClick(serverSettings: Record<string, ServerS
  */
 function resolvedKeyboardKeysOnly(serverSettings: Record<string, ServerSettingEntry>): boolean {
   return resolveBoolean(KEYBOARD_KEYS_ONLY_SPEC, serverSettings, {},
+    (key: string): string | null => getStringParam(key, null));
+}
+
+/**
+ * The `mac_option_as_alt` the deployment implies, off the shared ladder,
+ * resolved here for the reason `mac_cmd_as_ctrl` is: keyboard input is taken
+ * from the stream, whether or not a settings panel ever mounts.
+ * @param serverSettings The `server_settings` payload.
+ * @returns
+ */
+function resolvedMacOptionAsAlt(serverSettings: Record<string, ServerSettingEntry>): boolean {
+  return resolveBoolean(MAC_OPTION_AS_ALT_SPEC, serverSettings, { macDesktop: isMacDesktop() },
     (key: string): string | null => getStringParam(key, null));
 }
 
@@ -5169,6 +5193,7 @@ const initializeInput = (): void => {
   applyMacCmdAsCtrl();
   applyMacCtrlClickAsRightClick();
   applyKeyboardKeysOnly();
+  applyMacOptionAsAlt();
   applyTrackpadSpeed();
   applyGamepadRumble();
 
@@ -5686,6 +5711,16 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         applyKeyboardKeysOnly();
       } else {
         console.warn("Invalid value received for setKeyboardKeysOnly:", message.value);
+      }
+      break;
+    case 'setMacOptionAsAlt':
+      if (typeof message.value === 'boolean') {
+        macOptionAsAlt = message.value;
+        setBoolParam('mac_option_as_alt', macOptionAsAlt);
+        console.log(`Set mac_option_as_alt to ${macOptionAsAlt} and persisted.`);
+        applyMacOptionAsAlt();
+      } else {
+        console.warn("Invalid value received for setMacOptionAsAlt:", message.value);
       }
       break;
     case 'setManualResolution': {
@@ -6345,6 +6380,11 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     // Only the setKeyboardKeysOnly message persists this value.
     keyboardKeysOnly = !!settings.keyboard_keys_only;
     applyKeyboardKeysOnly();
+  }
+  if (settings.mac_option_as_alt !== undefined) {
+    // Only the setMacOptionAsAlt message persists this value.
+    macOptionAsAlt = !!settings.mac_option_as_alt;
+    applyMacOptionAsAlt();
   }
   if (settings.debug !== undefined) {
     debug = settings.debug === true;
@@ -9041,6 +9081,11 @@ class WorkerWebSocket {
               if (keysOnly !== keyboardKeysOnly) {
                   keyboardKeysOnly = keysOnly;
                   applyKeyboardKeysOnly();
+              }
+              const optionAsAlt = resolvedMacOptionAsAlt(obj.settings);
+              if (optionAsAlt !== macOptionAsAlt) {
+                  macOptionAsAlt = optionAsAlt;
+                  applyMacOptionAsAlt();
               }
               // After the gates above, so the one-time initial push honors them.
               maybeSendInitialClipboard();
