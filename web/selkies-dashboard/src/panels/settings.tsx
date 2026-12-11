@@ -23,6 +23,7 @@ import { ActionButton, Field, NativeSelect, RangeSlider, SwitchRow, Clip } from 
 import { useDashboard } from "@/state/dashboard";
 import { RESOLUTION_PRESETS, STREAMING_MODES, WEBCAM_ENCODER_OPTIONS, canPlayEncoder, displayLabel, framerateLabel } from "@/state/settings";
 import { useSettings } from "@/state/settings-context";
+import { setBlankOnBlur, useBlankOnBlur } from "@/state/blank-on-blur";
 import { t, tl } from "@/i18n";
 
 /** Enlarges a native range on coarse pointers, where a finger is the thumb. */
@@ -193,6 +194,7 @@ export function AudioDeviceSettings() {
 /** The display's own switches: anti-aliasing, cursors, pointer motion, HiDPI, alignment, and the UI scaling. */
 export function DisplaySettings() {
   const s = useSettings();
+  const blankOnBlur = useBlankOnBlur();
   const { addScreen, renderable, isSecondaryDisplay } = useDashboard();
   return (
     <>
@@ -202,6 +204,8 @@ export function DisplaySettings() {
         </ActionButton>
       )}
       <SwitchRow id="antiAliasingToggle" label={t('sections.screen.antiAliasingLabel')} checked={s.antiAliasing} onToggle={s.toggleAntiAliasing} />
+      <SwitchRow id="blankOnBlurToggle" label={t('sections.screen.blankOnBlurLabel')} title={t('sections.screen.blankOnBlurTitle')}
+        checked={blankOnBlur} onToggle={() => setBlankOnBlur(!blankOnBlur)} />
       {s.show.useBrowserCursors && (
         <SwitchRow id="useBrowserCursorsToggle" label={t('sections.screen.useNativeCursorStylesLabel')} checked={s.useBrowserCursors} onToggle={s.toggleBrowserCursors} />
       )}
