@@ -17,14 +17,20 @@
  * reaches the stream. `blur` blanks without asking `document.hasFocus()`,
  * whose answer during the event browsers do not agree on (focus moving into
  * one of the page's own iframes blanks too); `focus` and a page shown again
- * unblank where the document has focus. A browser preference, kept under the
- * prefixed `blank_on_blur` key, off unless chosen.
+ * unblank where the document has focus. A tab that was hidden long enough for
+ * the core to pause its video still holds the frame it had when left, so there
+ * the overlay stays until the core reports a fresh one on the screen
+ * (`window.videoStale`, `videoFresh`), for `FRESH_FRAME_WAIT_MS` at most: a
+ * stream that does not return must not hide what the page says about it. A
+ * browser preference, kept under the prefixed `blank_on_blur` key, off unless
+ * chosen.
  * @module
  */
 import * as React from "react";
 import { createPortal } from "react-dom";
 import { SelkiesLogo } from "@/components/logo";
 import { useBlankOnBlur } from "@/state/blank-on-blur";
+import { onCoreMessage } from "@/utils";
 
 /**
  * The overlay, whose one row is the page's upper 2:1 part: all a browser's tab
@@ -43,6 +49,9 @@ const LOGO_BOUNDS = "4.9 50.1 451.1 342.9";
 /** The mark takes 90% of that row's height, which leaves it narrower than the page at any size. */
 const LOGO_STYLE: React.CSSProperties = { width: "100%", height: "min(90vh, 45vw)" };
 
+/** How long a focused page waits for the resumed stream's first frame. */
+const FRESH_FRAME_WAIT_MS = 2000;
+
 /** The overlay and its focus listeners, while the pick is on. */
 export function BlankOnBlur() {
   const on = useBlankOnBlur();
@@ -50,11 +59,26 @@ export function BlankOnBlur() {
   React.useEffect(() => {
     const overlay = ref.current;
     if (!on || !overlay) return;
-    const blank = (): void => { overlay.style.display = "grid"; };
-    const update = (): void => {
-      if (document.hasFocus()) overlay.style.display = "none";
-      else blank();
+    let waitTimer: number | undefined;
+    const blank = (): void => {
+      window.clearTimeout(waitTimer);
+      overlay.style.display = "grid";
     };
+    const update = (): void => {
+      blank();
+      if (!document.hasFocus()) return;
+      if (!window.videoStale) {
+        overlay.style.display = "none";
+        return;
+      }
+      waitTimer = window.setTimeout(() => {
+        window.videoStale = false;
+        update();
+      }, FRESH_FRAME_WAIT_MS);
+    };
+    const offMessages = onCoreMessage((message) => {
+      if (message.type === "videoFresh") update();
+    });
     window.addEventListener("blur", blank);
     window.addEventListener("focus", update);
     window.addEventListener("pagehide", blank);
@@ -62,6 +86,8 @@ export function BlankOnBlur() {
     document.addEventListener("visibilitychange", update);
     update();
     return () => {
+      window.clearTimeout(waitTimer);
+      offMessages();
       window.removeEventListener("blur", blank);
       window.removeEventListener("focus", update);
       window.removeEventListener("pagehide", blank);
