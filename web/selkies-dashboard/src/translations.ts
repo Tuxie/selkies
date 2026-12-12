@@ -99,7 +99,7 @@ const en: Dictionary = {
             hidpiDisabledManualTitle: "A manual resolution is streamed as exact pixels either way; UI scaling sizes its desktop",
             antiAliasingLabel: "Anti-aliasing",
             blankOnBlurLabel: "Blank when unfocused",
-            blankOnBlurTitle: "Cover the stream in black while this browser window lacks focus, so tab thumbnails and the view on return do not show the desktop",
+            blankOnBlurTitle: "Cover the stream with the Selkies logo on black while this browser window lacks focus, so tab thumbnails and the view on return do not show the desktop",
             useNativeCursorStylesLabel: "Use CSS cursors",
             rawPointerMotionLabel: "Raw pointer motion",
             rawPointerMotionEnableTitle: "Ask the browser for unaccelerated movement under pointer lock (granted on Windows and macOS, refused on Linux and Android)",

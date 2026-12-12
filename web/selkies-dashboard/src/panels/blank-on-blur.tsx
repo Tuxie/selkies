@@ -5,10 +5,12 @@
  */
 
 /**
- * Blank on blur: while the page's window lacks focus, a black overlay covers
- * the whole page, so what the browser keeps of a page it stops rendering (a
- * tab thumbnail, the frame shown on return before the page draws again) is
- * black rather than the desktop as it was when left. The overlay is shown in
+ * Blank on blur: while the page's window lacks focus, the Selkies mark on
+ * black covers the whole page, so what the browser keeps of a page it stops
+ * rendering (a tab thumbnail, the frame shown on return before the page draws
+ * again) is that rather than the desktop as it was when left. The mark is
+ * inline SVG already in the page while hidden, so it has no image left to load or
+ * decode when the window loses focus. The overlay is shown in
  * the `blur` handler itself, by a style change rather than a React render, so
  * the window's next frame already carries it while the window still shows.
  * It passes pointer events through, so the click that refocuses the window
@@ -20,25 +22,31 @@
  * @module
  */
 import * as React from "react";
+import { createPortal } from "react-dom";
+import { SelkiesLogo } from "@/components/logo";
 import { useBlankOnBlur } from "@/state/blank-on-blur";
 
-/** The overlay and its focus listeners, while the pick is on. Renders nothing itself. */
+/** The overlay. `display` is the focus listeners' to change, so it stays the same here in every render. */
+const OVERLAY_STYLE: React.CSSProperties = {
+  position: "fixed", inset: 0, background: "#000", zIndex: 2147483647,
+  pointerEvents: "none", display: "none", placeItems: "center",
+};
+
+/** The largest square within 80% of the page's width and of its height. */
+const LOGO_STYLE: React.CSSProperties = { width: "min(80vw, 80vh)", height: "min(80vw, 80vh)" };
+
+/** The overlay and its focus listeners, while the pick is on. */
 export function BlankOnBlur() {
   const on = useBlankOnBlur();
+  const ref = React.useRef<HTMLDivElement>(null);
   React.useEffect(() => {
-    if (!on) return;
-    const overlay = document.createElement("div");
-    overlay.id = "blank-on-blur";
-    overlay.setAttribute("aria-hidden", "true");
-    Object.assign(overlay.style, {
-      position: "fixed", inset: "0", background: "#000", zIndex: "2147483647",
-      pointerEvents: "none", display: "none",
-    });
-    document.body.appendChild(overlay);
+    const overlay = ref.current;
+    if (!on || !overlay) return;
+    const blank = (): void => { overlay.style.display = "grid"; };
     const update = (): void => {
-      overlay.style.display = document.hasFocus() ? "none" : "block";
+      if (document.hasFocus()) overlay.style.display = "none";
+      else blank();
     };
-    const blank = (): void => { overlay.style.display = "block"; };
     window.addEventListener("blur", blank);
     window.addEventListener("focus", update);
     window.addEventListener("pagehide", blank);
@@ -51,8 +59,13 @@ export function BlankOnBlur() {
       window.removeEventListener("pagehide", blank);
       window.removeEventListener("pageshow", update);
       document.removeEventListener("visibilitychange", update);
-      overlay.remove();
     };
   }, [on]);
-  return null;
+  if (!on) return null;
+  return createPortal(
+    <div ref={ref} id="blank-on-blur" aria-hidden="true" style={OVERLAY_STYLE}>
+      <SelkiesLogo style={LOGO_STYLE} />
+    </div>,
+    document.body,
+  );
 }
