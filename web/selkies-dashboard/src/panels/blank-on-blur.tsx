@@ -26,17 +26,22 @@ import { createPortal } from "react-dom";
 import { SelkiesLogo } from "@/components/logo";
 import { useBlankOnBlur } from "@/state/blank-on-blur";
 
-/** The overlay. `display` is the focus listeners' to change, so it stays the same here in every render. */
+/**
+ * The overlay, whose one row is the page's upper 16:9 part: all a browser's tab
+ * thumbnail shows of a taller page. `display` is the focus listeners' to change,
+ * so it stays the same here in every render.
+ */
 const OVERLAY_STYLE: React.CSSProperties = {
   position: "fixed", inset: 0, background: "#000", zIndex: 2147483647,
   pointerEvents: "none", display: "none", placeItems: "center",
+  gridTemplateRows: "min(100vh, 56.25vw)",
 };
 
 /** The mark's own bounds in its 460-unit canvas, whose margins would leave it smaller and off center. */
 const LOGO_BOUNDS = "4.9 50.1 451.1 342.9";
 
-/** The mark is drawn as large as fits 80% of the page's width and of its height. */
-const LOGO_STYLE: React.CSSProperties = { width: "80vw", height: "80vh" };
+/** The mark takes 90% of that row's height, which leaves it narrower than the page at any size. */
+const LOGO_STYLE: React.CSSProperties = { width: "100%", height: "min(90vh, 50.625vw)" };
 
 /** The overlay and its focus listeners, while the pick is on. */
 export function BlankOnBlur() {
