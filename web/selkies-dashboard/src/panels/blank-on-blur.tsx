@@ -9,16 +9,16 @@
  * black covers the whole page, so what the browser keeps of a page it stops
  * rendering (a tab thumbnail, the frame shown on return before the page draws
  * again) is that rather than the desktop as it was when left. The mark is
- * inline SVG already in the page while hidden, so it has no image left to load or
- * decode when the window loses focus. The overlay is shown in
- * the `blur` handler itself, by a style change rather than a React render, so
- * the window's next frame already carries it while the window still shows.
- * It passes pointer events through, so the click that refocuses the window
+ * inline SVG already in the page while hidden, so it has no image left to load
+ * or decode when the window loses focus. The overlay is shown in the `blur`
+ * handler itself, by a style change rather than a React render, so the
+ * window's next frame already carries it while the window still shows. It
+ * passes pointer events through, so the click that refocuses the window
  * reaches the stream. `blur` blanks without asking `document.hasFocus()`,
  * whose answer during the event browsers do not agree on (focus moving into
  * one of the page's own iframes blanks too); `focus` and a page shown again
- * unblank where the document has focus. A browser preference, kept
- * under the prefixed `blank_on_blur` key, off unless chosen.
+ * unblank where the document has focus. A browser preference, kept under the
+ * prefixed `blank_on_blur` key, off unless chosen.
  * @module
  */
 import * as React from "react";
@@ -32,8 +32,11 @@ const OVERLAY_STYLE: React.CSSProperties = {
   pointerEvents: "none", display: "none", placeItems: "center",
 };
 
-/** The largest square within 80% of the page's width and of its height. */
-const LOGO_STYLE: React.CSSProperties = { width: "min(80vw, 80vh)", height: "min(80vw, 80vh)" };
+/** The mark's own bounds in its 460-unit canvas, whose margins would leave it smaller and off center. */
+const LOGO_BOUNDS = "4.9 50.1 451.1 342.9";
+
+/** The mark is drawn as large as fits 80% of the page's width and of its height. */
+const LOGO_STYLE: React.CSSProperties = { width: "80vw", height: "80vh" };
 
 /** The overlay and its focus listeners, while the pick is on. */
 export function BlankOnBlur() {
@@ -64,7 +67,7 @@ export function BlankOnBlur() {
   if (!on) return null;
   return createPortal(
     <div ref={ref} id="blank-on-blur" aria-hidden="true" style={OVERLAY_STYLE}>
-      <SelkiesLogo style={LOGO_STYLE} />
+      <SelkiesLogo viewBox={LOGO_BOUNDS} style={LOGO_STYLE} />
     </div>,
     document.body,
   );
