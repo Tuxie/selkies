@@ -18,6 +18,7 @@ use pulse::channelmap::Map as ChannelMap;
 use pulse::context::{Context, FlagSet as CtxFlags};
 use pulse::def::BufferAttr;
 use pulse::mainloop::standard::Mainloop;
+use pulse::proplist::Proplist;
 use pulse::sample::{Format, Spec};
 use pulse::stream::{FlagSet as StreamFlags, PeekResult, Stream};
 use pulse::time::MicroSeconds;
@@ -106,8 +107,7 @@ fn pa_capture_session_open(
     inner: &Inner,
     spec: &Spec,
     device: Option<&str>,
-    attr: &BufferAttr,
-    adjust_latency: bool,
+    latency_ms: i32,
     device_was_present: bool,
 ) -> Result<PaCaptureSession, SessionOpenError> {
     let tr = |e: &str| SessionOpenError::Transient(e.to_string());
@@ -115,7 +115,9 @@ fn pa_capture_session_open(
         Some(m) => m,
         None => return Err(tr("pa_mainloop_new() failed")),
     };
-    let mut context = match Context::new(&mainloop, "pcmflux") {
+    let context = capture_proplist(spec, latency_ms)
+        .and_then(|props| Context::new_with_proplist(&mainloop, "pcmflux", &props));
+    let mut context = match context {
         Some(c) => c,
         None => return Err(tr("pa_context_new() failed")),
     };
@@ -188,12 +190,13 @@ fn pa_capture_session_open(
         Some(s) => s,
         None => return Err(tr("pa_stream_new() failed")),
     };
-    let flags = if adjust_latency {
+    let attr = record_buffer_attr(spec, latency_ms);
+    let flags = if latency_ms > 0 {
         StreamFlags::ADJUST_LATENCY
     } else {
         StreamFlags::NOFLAGS
     };
-    if stream.connect_record(device, Some(attr), flags).is_err() {
+    if stream.connect_record(device, Some(&attr), flags).is_err() {
         return Err(tr("pa_stream_connect_record() failed"));
     }
     loop {
@@ -238,6 +241,34 @@ fn record_buffer_attr(spec: &Spec, latency_ms: i32) -> BufferAttr {
     }
 }
 
+/// The shortest pieces, in frames, PipeWire hands a PulseAudio client that does not ask for
+/// less in its properties: 5.3 ms at 48 kHz.
+const DEFAULT_MIN_PIECE_FRAMES: u64 = 256;
+
+/// The shortest pieces, in frames, a capture asks PipeWire for: its usual block size for low
+/// latency.
+const MIN_PIECE_FRAMES: u64 = 128;
+
+/// What the capture's connection tells the sound server about itself. Pieces longer than a
+/// packet and out of step with it hold packets back, so a capture that asks for less than
+/// `DEFAULT_MIN_PIECE_FRAMES`, as those of 2.5 and 5 ms packets do, lowers PipeWire's limit on
+/// them. Only one that asks for less than `MIN_PIECE_FRAMES` also lowers the limit on the
+/// latency it requests, which may make the whole sound graph run in blocks that short.
+/// PulseAudio has no such limits and does not read the properties, and `PULSE_PROP` in the
+/// environment overrides them.
+fn capture_proplist(spec: &Spec, latency_ms: i32) -> Option<Proplist> {
+    let mut props = Proplist::new()?;
+    let asked = u64::try_from(latency_ms).unwrap_or(0) * u64::from(spec.rate) / 1000;
+    let shortest = format!("{MIN_PIECE_FRAMES}/{}", spec.rate);
+    if (1..DEFAULT_MIN_PIECE_FRAMES).contains(&asked) {
+        props.set_str("pulse.min.frag", &shortest).ok()?;
+    }
+    if (1..MIN_PIECE_FRAMES).contains(&asked) {
+        props.set_str("pulse.min.quantum", &shortest).ok()?;
+    }
+    Some(props)
+}
+
 /// Record from the sound server into `run` until a stop is pending, or say why it cannot go on.
 ///
 /// The PulseAudio mainloop must be pumped continuously, so this holds the capture thread:
@@ -266,9 +297,6 @@ pub(crate) fn capture_sessions(
         channels: settings.channels as u8,
     };
 
-    let attr = record_buffer_attr(&spec, settings.latency_ms);
-    let adjust_latency = settings.latency_ms > 0;
-
     let device = settings.device_name.as_deref();
 
     let mut last_log = Instant::now();
@@ -287,14 +315,8 @@ pub(crate) fn capture_sessions(
             break;
         }
         if session.is_none() {
-            let opened = pa_capture_session_open(
-                inner,
-                &spec,
-                device,
-                &attr,
-                adjust_latency,
-                ever_connected,
-            );
+            let opened =
+                pa_capture_session_open(inner, &spec, device, settings.latency_ms, ever_connected);
             let cap = match (&opened, ever_connected) {
                 (Err(SessionOpenError::DeviceNotFound(_)), _) => DEVICE_WAIT_TRIES,
                 (_, true) => RECONNECT_TRIES,
@@ -718,6 +740,34 @@ mod tests {
             assert_eq!(
                 record_buffer_attr(&spec, unasked).fragsize,
                 20 * bytes_per_ms
+            );
+        }
+    }
+
+    /// PipeWire's limits are lowered as far as the packets need: the pieces for 2.5 ms packets,
+    /// which ask for 2 ms, and 5 ms ones, the block size of the sound graph for 2.5 ms alone.
+    #[test]
+    fn a_capture_lowers_only_the_limits_that_hold_it_back() {
+        let spec = Spec {
+            format: Format::F32le,
+            rate: 48000,
+            channels: 2,
+        };
+        let low = Some("128/48000");
+        for (ms, frag, quantum) in [
+            (-1, None, None),
+            (0, None, None),
+            (2, low, low),
+            (5, low, None),
+            (10, None, None),
+            (20, None, None),
+        ] {
+            let props = capture_proplist(&spec, ms).unwrap();
+            assert_eq!(props.get_str("pulse.min.frag").as_deref(), frag, "{ms} ms");
+            assert_eq!(
+                props.get_str("pulse.min.quantum").as_deref(),
+                quantum,
+                "{ms} ms"
             );
         }
     }
