@@ -9,7 +9,7 @@
 //! the WebRTC gate, and the `SETTINGS` payload as the server parses it.
 //!
 //! Text frames carry the control verbs. Binary frames are typed by their first byte:
-//! `0x01` Opus audio in pcmflux's native framing, `0x03` JPEG and `0x04` video stripes as
+//! `0x01` audio in pcmflux's native framing, `0x03` JPEG and `0x04` video stripes as
 //! pixelflux emits them (header and all), `0x02` a client's microphone Opus packet, `0x06` a
 //! webcam frame for the virtual camera, `0x05` gzip-wrapped control text, `0x07` padding
 //! toward a page that sent `_pad,1`, which drops it unread (`PathProbe`), and `0x08` the still

@@ -26,7 +26,7 @@ use pixelflux::sink::CursorSink;
 use serde_json::{Map, Value as Json};
 use tokio::sync::broadcast;
 
-use crate::audio::{AudioPacket, MicWrite};
+use crate::audio::{AudioDecodes, AudioPacket, MicWrite};
 use crate::capture::FrameBatch;
 use crate::display::Layouts;
 use crate::stats::StreamSource;
@@ -363,8 +363,8 @@ pub trait Audio: Send + Sync {
     fn subscribe(&self) -> broadcast::Receiver<AudioPacket>;
     /// A page connected; it joins the RED gate.
     fn client_joined(&self, id: ClientId);
-    /// A page's settings said whether it decodes Opus+RED.
-    fn client_settings(&self, id: ClientId, audio_redundancy: bool);
+    /// A page said what it takes beside plain Opus.
+    fn client_decodes(&self, id: ClientId, decodes: AudioDecodes);
     /// A page left; with `ends_capture` the capture stops, else the RED gate is recomputed.
     async fn client_left(&self, id: ClientId, ends_capture: bool);
     /// Bring the capture in line with the start policy once a page's first settings are in.

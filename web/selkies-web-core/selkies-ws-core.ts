@@ -21,7 +21,7 @@
  * (`SOCKET_WORKER_SRC`).
  * Binary messages are typed by their first byte. From the server: `0x01`
  * audio (Opus, with the RED redundancy layout documented on
- * extractOpusFrames), `0x03` a JPEG stripe (`u8 reserved`, `u16 frame id`,
+ * extractOpusFrames, or the bare samples, marked `AUDIO_PCM`), `0x03` a JPEG stripe (`u8 reserved`, `u16 frame id`,
  * `u16 stripe Y`, JPEG data), `0x04` a full video frame (`u8` codec and
  * frame kind, `u16 frame id`, `u16 stripe Y`, `u16 width`, `u16
  * height`, `u16` the id of the frame it predicts from -- its own id when it
@@ -44,7 +44,8 @@
  * From the client: `0x02` microphone Opus, `0x06` webcam frames
  * (startWebcamCapture), and `0x05` gzipped large text once the server echoed
  * `_gz,1`. Text messages are control. `_ping,<n>` is answered `_pong,<n>` at
- * once, which the client advertises as `_ping,1`. The client sends `SETTINGS,{json}`,
+ * once, which the client advertises as `_ping,1`, as it does the audio it
+ * takes beside plain Opus as `_audio,red,pcm`. The client sends `SETTINGS,{json}`,
  * `r,WxH,displayId`, `START_VIDEO`, `STOP_VIDEO`, `START_AUDIO`, `STOP_AUDIO`,
  * `REQUEST_KEYFRAME`, `LOST_FRAME <id>` (a frame the decoder dropped, which
  * the encoder then predicts past), `DECODE_PACE <fps>` (the rate the decoder
@@ -251,6 +252,12 @@ let audioSocketNew = false;
  */
 const AUDIO_QUIET = 0x80;
 /**
+ * Bit of the same byte that marks an audio message whose bytes after the first
+ * two are not Opus but interleaved little-endian `f32` samples, which go to the
+ * playback worklet as they are.
+ */
+const AUDIO_PCM = 0x40;
+/**
  * 32-bit wrap-safe comparison of audio timestamps.
  * @param a
  * @param b
@@ -356,6 +363,10 @@ let audioDecoderFailures = 0;
 const audioDecodable = (): boolean => !workersBlocked() && audioDecoderFailures < 2;
 /** Whether the playback pipeline was built for low latency (`wantsLowLatencyAudio`). */
 let playbackLowLatency = false;
+/** The channels it was built for (`getAudioChannelCount`), which raw PCM is read by. */
+let playbackChannels = 2;
+/** Whether the playback pipeline is the one the settings ask for now. */
+const playbackFitsSettings = (): boolean => playbackLowLatency === wantsLowLatencyAudio() && playbackChannels === getAudioChannelCount();
 /** Whether the log already says audio stays off under a policy refusing workers. */
 let audioRefusedNoted = false;
 let canvas: HTMLCanvasElement | null = null;
@@ -896,11 +907,11 @@ const METRICS_INTERVAL_MS = 500;
  */
 const AUDIO_RELAY_CEILING_MS = 80;
 /**
- * The playback AudioContext, at the rate every Opus packet decodes to. Chromium
- * grants a hint of 0 as the smallest output buffer the platform runs, where the
- * default, `interactive`, is the platform's usual one: 128 samples for 512 on
- * Linux, 128 for 256 on macOS, and on Windows the audio driver's shortest
- * period, where it has one shorter than 10 ms. Gecko and
+ * The playback AudioContext, at the rate every Opus packet decodes to and PCM
+ * is captured at. Chromium grants a hint of 0 as the smallest output buffer the
+ * platform runs, where the default, `interactive`, is the platform's usual one:
+ * 128 samples for 512 on Linux, 128 for 256 on macOS, and on Windows the audio
+ * driver's shortest period, where it has one shorter than 10 ms. Gecko and
  * WebKit take the hint and do nothing with it.
  * @param lowLatency Whether to ask for that smallest buffer.
  * @returns The context's options.
@@ -8563,7 +8574,7 @@ class WorkerWebSocket {
         startAudioDecoder();
       }
     };
-    const channels = getAudioChannelCount();
+    const channels = playbackChannels;
     worker.postMessage({
       type: 'init',
       data: {
@@ -8597,13 +8608,14 @@ class WorkerWebSocket {
     if (window.isAudioInitializing || !audioDecodable()) return;
     // Kept through a reconnect in place: only the new socket's line to the decoder is new.
     if (audioDecoderWorker && audioContext && audioContext.state !== 'closed' && audioWorkletNode
-        && playbackLowLatency === wantsLowLatencyAudio()) {
+        && playbackFitsSettings()) {
       wireSocketToDecoder();
       audioDecoderWorker.postMessage({ type: 'reconnected' });
       return true;
     }
     window.isAudioInitializing = true;
     playbackLowLatency = wantsLowLatencyAudio();
+    playbackChannels = getAudioChannelCount();
 
     try {
       if (audioDecoderWorker) {
@@ -9063,7 +9075,7 @@ class WorkerWebSocket {
         registerProcessor('audio-frame-processor', AudioFrameProcessor);
       `;
       await audioContext.audioWorklet.addModule(workletModuleURL(audioWorkletProcessorCode));
-      const workletChannels = getAudioChannelCount();
+      const workletChannels = playbackChannels;
       if (workletChannels > 2) {
         try {
           audioContext.destination.channelCount = Math.min(
@@ -9118,7 +9130,7 @@ class WorkerWebSocket {
       window.isAudioInitializing = false;
     }
     // The server's settings came while the pipeline was being built.
-    if (audioContext && playbackLowLatency !== wantsLowLatencyAudio()) return initializeAudio();
+    if (audioContext && !playbackFitsSettings()) return initializeAudio();
   }
 
   /** Reinitializes the audio decoder in its worker, building the whole pipeline first if it is missing. */
@@ -9611,6 +9623,8 @@ class WorkerWebSocket {
     try { websocket!.send('_frag,1'); } catch (e) { /* handshake is best-effort */ }
     try { websocket!.send('_stillparts,1'); } catch (e) { /* handshake is best-effort */ }
     try { websocket!.send('_still,1'); } catch (e) { /* handshake is best-effort */ }
+    // A shared viewer says so too: one page that does not has every page sent plain Opus.
+    try { websocket!.send('_audio,red,pcm'); } catch (e) { /* handshake is best-effort */ }
     window.postMessage({ type: 'trackpadModeUpdate', enabled: trackpadMode }, window.location.origin);
     if (!isSharedMode) {
       const settingsPrefix = `${storageAppName}_`;
@@ -9859,6 +9873,14 @@ class WorkerWebSocket {
               audioDecoderWorker.postMessage({ type: 'quiet' });
               return;
             }
+            if (new Uint8Array(arrayBuffer, 1, 1)[0] & AUDIO_PCM) {
+              if (!isSharedMode && window.currentAudioBufferDuration >= audioRelayCeiling()) {
+                window.currentAudioDropped++;
+                return;
+              }
+              audioDecoderWorker.postMessage({ type: 'pcm', data: { message: arrayBuffer, path: pageReadsPath() } }, [arrayBuffer]);
+              return;
+            }
             const opusFrames = extractOpusFrames(arrayBuffer).filter((opus: ArrayBuffer): number => opus.byteLength);
             for (let i = 0; i < opusFrames.length; i++) {
               if (!isSharedMode && window.currentAudioBufferDuration >= audioRelayCeiling()) {
@@ -9878,7 +9900,7 @@ class WorkerWebSocket {
           } else {
             console.warn("AudioDecoderWorker not ready. Attempting to initialize audio pipeline.");
             void initializeAudio().then((): void => {
-              if (audioDecoderWorker) {
+              if (audioDecoderWorker && !(new Uint8Array(arrayBuffer, 1, 1)[0] & AUDIO_PCM)) {
                 const opusFrames = extractOpusFrames(arrayBuffer);
                 for (const opusDataArrayBuffer of opusFrames) {
                   if (opusDataArrayBuffer.byteLength === 0) continue;
@@ -10464,7 +10486,7 @@ class WorkerWebSocket {
               followMachineTrouble(machineTroubleOf(obj.settings));
               const changes = sanitizeAndStoreSettings(obj.settings);
               // Rebuilds the playback pipeline where it was built for the other latency.
-              if (audioContext && playbackLowLatency !== wantsLowLatencyAudio()) void initializeAudio();
+              if (audioContext && !playbackFitsSettings()) void initializeAudio();
               if (typeof window['encoder'] === 'string' && window['encoder'] !== currentEncoderMode) {
                   const newEnc = window['encoder'];
                   console.log(`Server settings switch encoder ${currentEncoderMode} -> ${newEnc}.`);
@@ -11409,8 +11431,9 @@ function buildMultiopusDescription(channels: number): ArrayBuffer | null {
 
 /**
  * Source of the Opus decode worker. It answers `init` (channels and the
- * surround description), `decode`, `reinitialize`, `reconnected` (a new
- * connection, whichever side holds its socket), `updatePipelineStatus`,
+ * surround description), `decode`, `pcm` (a message of raw samples, which
+ * needs no decoding), `reinitialize`, `reconnected` (a new connection,
+ * whichever side holds its socket), `updatePipelineStatus`,
  * and `close`, and posts `decodedAudioData` with interleaved f32 PCM,
  * `decoderInitialized`, `decoderInitFailed`, and `decoderError`. A decoder an
  * error closed is started again by the next packet off the socket's own line,
@@ -11722,6 +11745,14 @@ ${opusModuleSource.replace(/^export /gm, '')}
     else self.postMessage({ type: 'decodedAudioData', pcmBuffer: pcm, quiet: ending }, [pcm]);
   }
 
+  // Raw samples need no decoder: whole frames go to the worklet as they came.
+  function forwardPcm(message) {
+    const samples = message.slice(2);
+    lastAudioTs = null;
+    if (samples.byteLength === 0 || samples.byteLength % (4 * decoderConfig.numberOfChannels)) return;
+    postPcm(samples, (new Uint8Array(message, 1, 1)[0] & ${AUDIO_QUIET}) !== 0);
+  }
+
   async function initializeDecoderInWorker() {
     // Whatever its state: a surround one reads closed with one of its streams' decoders, the others open.
     if (decoderAudio) { try { decoderAudio.close(); } catch (e) { /* closed */ } }
@@ -11820,6 +11851,10 @@ ${opusModuleSource.replace(/^export /gm, '')}
         await initializeDecoderInWorker();
         break;
       case 'quiet': forwardQuiet(); break;
+      case 'pcm':
+        if (data.path !== undefined) notePath(data.path);
+        forwardPcm(data.message);
+        break;
       case 'decode':
         if (data.path !== undefined) notePath(data.path);
         if (decoderAudio && decoderAudio.state === 'configured') {
@@ -11856,12 +11891,14 @@ ${opusModuleSource.replace(/^export /gm, '')}
           }
           audioLineAt = performance.now();
           if (m.data.path !== undefined) notePath(m.data.path);
+          const flags = m.data.buffer.byteLength < 2 ? 0 : new Uint8Array(m.data.buffer, 1, 1)[0];
+          if (flags & ${AUDIO_PCM}) { forwardPcm(m.data.buffer); return; }
+          const quiet = (flags & ${AUDIO_QUIET}) !== 0;
+          if (quiet && m.data.buffer.byteLength <= 2) { forwardQuiet(); return; }
           if (!decoderAudio || decoderAudio.state !== 'configured') {
             if (decoderAudio && decoderAudio.state === 'closed' && performance.now() - decoderStartedAt >= DECODER_RESTART_MS) void initializeDecoderInWorker();
             return;
           }
-          const quiet = (new Uint8Array(m.data.buffer, 1, 1)[0] & ${AUDIO_QUIET}) !== 0;
-          if (quiet && m.data.buffer.byteLength <= 2) { forwardQuiet(); return; }
           const frames = extractOpusFrames(m.data.buffer).filter((opus) => opus.byteLength);
           frames.forEach((opus, i) => {
             try {

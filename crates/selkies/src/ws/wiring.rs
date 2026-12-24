@@ -21,7 +21,7 @@ use pixelflux::{CaptureSettings, StreamInfo, StreamStats};
 use serde_json::{Map, Value as Json};
 use tokio::sync::broadcast;
 
-use crate::audio::{AudioEngine, AudioPacket, MicWrite, MicrophoneUplink};
+use crate::audio::{AudioDecodes, AudioEngine, AudioPacket, MicWrite, MicrophoneUplink};
 use crate::capture::{DisplayCapture, FrameBatch};
 use crate::core::{DisplayId, PRIMARY_DISPLAY, Role};
 use crate::display::{Layouts, WaylandOutputs, wayland_output_id};
@@ -226,8 +226,8 @@ impl Audio for EngineAudio {
         self.0.client_joined(id);
     }
 
-    fn client_settings(&self, id: ClientId, audio_redundancy: bool) {
-        self.0.client_settings(id, audio_redundancy);
+    fn client_decodes(&self, id: ClientId, decodes: AudioDecodes) {
+        self.0.client_decodes(id, decodes);
     }
 
     async fn client_left(&self, id: ClientId, ends_capture: bool) {

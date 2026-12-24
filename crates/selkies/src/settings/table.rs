@@ -549,6 +549,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "audio_codec",
+        kind: Kind::Enum,
+        default: "opus",
+        help: "How server-to-client audio is coded. opus compresses it to audio_bitrate. pcm sends the captured samples unchanged (32-bit float at 48 kHz), which is lossless and a few milliseconds faster, at 3 Mbit/s for stereo and with no redundancy, so it is meant for a fast, steady network alone and stays PCM on a slow one, where audio then drops out. It applies over WebSockets while every connected page can play it; otherwise audio is Opus. WebRTC does not support it and always carries Opus.",
+        env_vars: &[],
+        allowed: &["opus", "pcm"],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "audio_bitrate",
         kind: Kind::Enum,
         default: "128000",
@@ -3338,6 +3352,10 @@ impl Settings {
 
     pub fn audio_frame_duration_ms(&self) -> &str {
         self.str_value("audio_frame_duration_ms")
+    }
+
+    pub fn audio_codec(&self) -> &str {
+        self.str_value("audio_codec")
     }
 
     pub fn audio_bitrate(&self) -> &str {

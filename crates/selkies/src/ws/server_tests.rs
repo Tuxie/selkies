@@ -13,6 +13,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use serde_json::{Value as Json, json};
 
+use crate::audio::AudioDecodes;
 use crate::core::PRIMARY_DISPLAY;
 use crate::ws::client::Frame;
 use crate::ws::client::testing::FakeSocket;
@@ -1607,6 +1608,38 @@ async fn a_pick_needs_full_permissions_on_both_pages() {
         "another token holds keyboard and mouse"
     );
     *rig.tokens.mk.lock() = None;
+}
+
+/// A page's first word on the audio it takes stands: a payload that says nothing of it, as the
+/// late keyboard layout's, takes nothing back, and no page can have the capture restarted over
+/// and over. An older page says it in its first `SETTINGS`.
+#[tokio::test]
+async fn the_first_word_on_the_audio_a_page_takes_stands() {
+    let rig = Rig::new();
+    let said = || rig.audio.decodes.lock().clone();
+    let mut page = rig.controller().await;
+    page.say("_audio,red,pcm").await;
+    let both = AudioDecodes {
+        red: true,
+        pcm: true,
+    };
+    assert_eq!(said(), [(page.id(), both)], "before any SETTINGS");
+    page.say(r#"SETTINGS,{"tabId":"a","audioRedundancy":true}"#)
+        .await;
+    page.say(r#"SETTINGS,{"keyboardLayout":"se"}"#).await;
+    page.say("_audio,red").await;
+    settle().await;
+    assert_eq!(said(), [(page.id(), both)]);
+
+    let mut older = rig.controller().await;
+    older
+        .say(r#"SETTINGS,{"tabId":"a","audioRedundancy":true}"#)
+        .await;
+    let red = AudioDecodes {
+        red: true,
+        pcm: false,
+    };
+    assert_eq!(said().last(), Some(&(older.id(), red)));
 }
 
 #[tokio::test]

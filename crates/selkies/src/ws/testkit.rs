@@ -20,7 +20,7 @@ use pixelflux::{CaptureSettings, StreamInfo, StreamStats};
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::broadcast;
 
-use crate::audio::{AudioPacket, MicWrite};
+use crate::audio::{AudioDecodes, AudioPacket, MicWrite};
 use crate::capture::FrameBatch;
 use crate::display::{Layout, Layouts};
 use crate::settings::Settings;
@@ -477,6 +477,7 @@ impl MicUplink for FakeMic {
 pub struct FakeAudio {
     pub capturing: Mutex<bool>,
     pub bitrates: Mutex<Vec<i32>>,
+    pub decodes: Mutex<Vec<(ClientId, AudioDecodes)>>,
     pub left: Mutex<Vec<(ClientId, bool)>>,
     pub tx: broadcast::Sender<AudioPacket>,
 }
@@ -486,6 +487,7 @@ impl Default for FakeAudio {
         FakeAudio {
             capturing: Mutex::new(false),
             bitrates: Mutex::new(Vec::new()),
+            decodes: Mutex::new(Vec::new()),
             left: Mutex::new(Vec::new()),
             tx: broadcast::channel(16).0,
         }
@@ -514,7 +516,9 @@ impl Audio for FakeAudio {
         self.tx.subscribe()
     }
     fn client_joined(&self, _id: ClientId) {}
-    fn client_settings(&self, _id: ClientId, _r: bool) {}
+    fn client_decodes(&self, id: ClientId, decodes: AudioDecodes) {
+        self.decodes.lock().push((id, decodes));
+    }
     async fn client_left(&self, id: ClientId, ends: bool) {
         self.left.lock().push((id, ends));
     }

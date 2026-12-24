@@ -31,8 +31,10 @@
 //! ([`HealthMonitor`]). After each start the pcmflux record stream is checked to sit on the source
 //! it asked for, since PipeWire often attaches a recording app to the default source instead.
 //!
-//! The RED gate: the configured distance only while the server allows it, at least one client is
-//! connected, and every client that has said what it decodes advertised Opus+RED; a single
+//! The coding gate: the stream every WebSockets client shares is coded as all of them take it, raw
+//! PCM where the server is set to it (`audio_codec`), else Opus with the configured RED distance
+//! where the server allows that, else plain Opus. The first two each need at least one client
+//! connected, and every client that has said what it takes to have advertised it; a single
 //! plain-only or silent client falls the whole stream back to plain frames, which decode
 //! everywhere. A page that joins a running capture stays out of the gate until its first
 //! settings or [`RED_SETTLE`], whichever comes first, so a page reconnecting in place does not
@@ -118,13 +120,48 @@ pub enum Framing {
     Raw,
 }
 
-/// What a client said about Opus+RED.
+/// What a page takes beside plain Opus, as it says when it connects; nothing for one that never
+/// said.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioDecodes {
+    /// Opus+RED.
+    pub red: bool,
+    /// Raw PCM.
+    pub pcm: bool,
+}
+
+/// Whether a client has said what it takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RedCapability {
+pub enum AudioCapability {
     /// Joined a running capture and has not said yet; counted neither way.
     Unsettled,
-    /// Decodes Opus+RED, or does not (plain-only, including one that never said).
-    Capable(bool),
+    /// What it takes, plain Opus alone for one that never said.
+    Settled(AudioDecodes),
+}
+
+impl AudioCapability {
+    /// Whether the client is known not to take what `what` reads.
+    fn lacks(self, what: fn(AudioDecodes) -> bool) -> bool {
+        matches!(self, AudioCapability::Settled(decodes) if !what(decodes))
+    }
+}
+
+/// How the shared stream is coded: raw PCM, or Opus with this many redundant blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Coding {
+    pcm: bool,
+    red: i32,
+}
+
+impl Coding {
+    /// The coding as the log names it, Opus at `bps`.
+    fn describe(self, bps: i32) -> String {
+        if self.pcm {
+            "raw PCM".to_string()
+        } else {
+            format!("Opus at {bps} bps, RED distance {}", self.red)
+        }
+    }
 }
 
 /// One encoded frame as the broadcast carries it.
@@ -218,28 +255,34 @@ impl PtsClock {
     }
 }
 
-/// Which clients decode Opus+RED, and what the gate resolves to.
-struct RedGate {
-    enabled: bool,
+/// Which clients take more than plain Opus, and what the gate resolves to.
+struct CodingGate {
+    /// The server is set to send raw PCM (`audio_codec`).
+    pcm: bool,
+    /// The server allows redundancy, at `distance`.
+    red: bool,
     distance: i32,
-    clients: HashMap<ClientId, RedCapability>,
+    clients: HashMap<ClientId, AudioCapability>,
 }
 
-impl RedGate {
-    /// The RED distance for the shared stream: the configured one only when the server allows
-    /// it, at least one client is connected, and every settled client advertised Opus+RED.
-    fn compute(&self) -> i32 {
-        if !self.enabled || self.clients.is_empty() {
-            return 0;
+impl CodingGate {
+    /// The shared stream's coding: raw PCM or the configured RED distance, PCM before RED, each
+    /// only when the server is set to it, at least one client is connected, and every settled
+    /// client advertised it; plain Opus otherwise.
+    fn compute(&self) -> Coding {
+        let all = |what: fn(AudioDecodes) -> bool| {
+            !self.clients.is_empty() && !self.clients.values().any(|c| c.lacks(what))
+        };
+        if self.pcm && all(|d| d.pcm) {
+            Coding { pcm: true, red: 0 }
+        } else if self.red && all(|d| d.red) {
+            Coding {
+                pcm: false,
+                red: self.distance,
+            }
+        } else {
+            Coding::default()
         }
-        if self
-            .clients
-            .values()
-            .any(|cap| *cap == RedCapability::Capable(false))
-        {
-            return 0;
-        }
-        self.distance
     }
 }
 
@@ -302,8 +345,8 @@ struct Shared {
     epoch: AtomicU64,
     clock: Mutex<PtsClock>,
     bitrate: AtomicI32,
-    /// The RED distance the running capture frames with.
-    active_red: AtomicI32,
+    /// The coding the running capture was started with.
+    active: Mutex<Coding>,
     health: Mutex<HealthMonitor>,
     /// The live capture, for the controls that apply without the audio lock.
     capture: Mutex<Option<Arc<AudioCapture>>>,
@@ -370,7 +413,7 @@ pub struct AudioEngine {
     channels: i32,
     tx: broadcast::Sender<AudioPacket>,
     shared: Arc<Shared>,
-    gate: Mutex<RedGate>,
+    gate: Mutex<CodingGate>,
     pipeline: tokio::sync::Mutex<Pipeline>,
 }
 
@@ -418,8 +461,9 @@ impl AudioEngine {
         let distance = i32::try_from(s.audio_redundancy_distance())
             .unwrap_or(AUDIO_RED_DISTANCE)
             .clamp(0, RED_MAX_DISTANCE);
-        let gate = RedGate {
-            enabled: s.audio_redundancy().on,
+        let gate = CodingGate {
+            pcm: s.audio_codec() == "pcm",
+            red: s.audio_redundancy().on,
             distance,
             clients: HashMap::new(),
         };
@@ -438,7 +482,7 @@ impl AudioEngine {
                 epoch: AtomicU64::new(0),
                 clock: Mutex::new(PtsClock::new()),
                 bitrate: AtomicI32::new(bitrate),
-                active_red: AtomicI32::new(0),
+                active: Mutex::new(Coding::default()),
                 health: Mutex::new(HealthMonitor::new(RESTART_FLOOR)),
                 capture: Mutex::new(None),
             }),
@@ -489,13 +533,13 @@ impl AudioEngine {
     /// allows redundancy, else 0 (plain Opus), one control for both transports.
     pub fn red_distance(&self) -> i32 {
         let gate = self.gate.lock();
-        if gate.enabled { gate.distance } else { 0 }
+        if gate.red { gate.distance } else { 0 }
     }
 
     /// The RED distance the running capture frames with (0 when stopped or `Raw`).
     pub fn active_red_distance(&self) -> i32 {
         if self.is_capturing() {
-            self.shared.active_red.load(Ordering::Acquire)
+            self.shared.active.lock().red
         } else {
             0
         }
@@ -553,9 +597,9 @@ impl AudioEngine {
     pub fn client_joined(self: &Arc<Self>, id: ClientId) {
         let unsettled = self.is_capturing();
         let capability = if unsettled {
-            RedCapability::Unsettled
+            AudioCapability::Unsettled
         } else {
-            RedCapability::Capable(false)
+            AudioCapability::Settled(AudioDecodes::default())
         };
         self.gate.lock().clients.insert(id, capability);
         if unsettled {
@@ -575,8 +619,8 @@ impl AudioEngine {
         {
             let mut gate = self.gate.lock();
             match gate.clients.get_mut(&id) {
-                Some(capability @ RedCapability::Unsettled) => {
-                    *capability = RedCapability::Capable(false);
+                Some(capability @ AudioCapability::Unsettled) => {
+                    *capability = AudioCapability::Settled(AudioDecodes::default());
                 }
                 _ => return,
             }
@@ -586,16 +630,24 @@ impl AudioEngine {
         }
     }
 
-    /// A page's settings said whether it decodes Opus+RED (`audioRedundancy`).
-    pub fn client_settings(&self, id: ClientId, audio_redundancy: bool) {
-        self.gate
-            .lock()
-            .clients
-            .insert(id, RedCapability::Capable(audio_redundancy));
+    /// Re-gate off the caller's path, once whatever holds the audio lock is done.
+    fn regate_later(self: &Arc<Self>) -> JoinHandle<()> {
+        let engine = self.clone();
+        tokio::spawn(async move { engine.lock().await.regate().await })
+    }
+
+    /// A page said what it takes beside plain Opus. One that says so only after [`RED_SETTLE`]
+    /// had the stream fall back for it, so the running capture is re-gated.
+    pub fn client_decodes(self: &Arc<Self>, id: ClientId, decodes: AudioDecodes) {
+        let settled = AudioCapability::Settled(decodes);
+        let before = self.gate.lock().clients.insert(id, settled);
+        if before != Some(settled) && self.is_capturing() {
+            drop(self.regate_later());
+        }
     }
 
     /// What the gate knows about a page.
-    pub fn client_capability(&self, id: ClientId) -> Option<RedCapability> {
+    pub fn client_capability(&self, id: ClientId) -> Option<AudioCapability> {
         self.gate.lock().clients.get(&id).copied()
     }
 
@@ -681,24 +733,23 @@ impl AudioEngine {
         let mut capture_settings =
             opus_capture_settings(Some(&device), self.channels, self.bitrate(), frame_ms);
         capture_settings.debug_logging = debug_logging;
-        let red_distance = match self.framing {
+        let coding = match self.framing {
             Framing::Headered => {
                 capture_settings.omit_audio_header = false;
                 self.gate.lock().compute()
             }
             Framing::Raw => {
                 capture_settings.omit_audio_header = true;
-                0
+                Coding::default()
             }
         };
-        capture_settings.red_distance = red_distance;
-        self.shared
-            .active_red
-            .store(red_distance, Ordering::Release);
+        capture_settings.red_distance = coding.red;
+        capture_settings.pcm = coding.pcm;
+        *self.shared.active.lock() = coding;
         info!(target: "audio",
-            "Starting pcmflux audio pipeline: device '{}', {} bps, {} ch, RED distance {red_distance}.",
+            "Starting pcmflux audio pipeline: device '{}', {} ch, {}.",
             capture_settings.device_name.as_deref().unwrap_or("default"),
-            capture_settings.opus_bitrate, capture_settings.channels);
+            capture_settings.channels, coding.describe(capture_settings.opus_bitrate));
 
         let capture = Arc::new(AudioCapture::new());
         if self.channels > 2 {
@@ -787,11 +838,12 @@ impl AudioEngine {
             return;
         }
         let desired = self.gate.lock().compute();
-        let active = self.shared.active_red.load(Ordering::Acquire);
+        let active = *self.shared.active.lock();
         if desired == active || !self.is_capturing() {
             return;
         }
-        info!(target: "audio", "Audio RED gate changed ({active} -> {desired}); restarting audio pipeline.");
+        let bps = self.bitrate();
+        info!(target: "audio", "Audio coding changed ({} -> {}); restarting audio pipeline.", active.describe(bps), desired.describe(bps));
         self.stop_locked(p).await;
         self.start_locked(p).await;
     }
@@ -859,6 +911,12 @@ async fn enforce_routing(device: String) {
 mod tests {
     use super::*;
     use crate::audio::install_test_settings;
+
+    /// A page that decodes Opus+RED and takes no raw PCM.
+    const RED: AudioDecodes = AudioDecodes {
+        red: true,
+        pcm: false,
+    };
 
     const FRAME: u64 = 480;
 
@@ -960,29 +1018,55 @@ mod tests {
 
     #[test]
     fn the_red_gate_needs_every_settled_client_capable() {
-        let mut gate = RedGate {
-            enabled: true,
+        let mut gate = CodingGate {
+            pcm: false,
+            red: true,
             distance: 2,
             clients: HashMap::new(),
         };
-        assert_eq!(gate.compute(), 0, "no clients");
-        gate.clients.insert(1, RedCapability::Capable(true));
-        assert_eq!(gate.compute(), 2);
-        gate.clients.insert(2, RedCapability::Unsettled);
+        assert_eq!(gate.compute().red, 0, "no clients");
+        gate.clients.insert(1, AudioCapability::Settled(RED));
+        assert_eq!(gate.compute().red, 2);
+        gate.clients.insert(2, AudioCapability::Unsettled);
         assert_eq!(
-            gate.compute(),
+            gate.compute().red,
             2,
             "a client still settling is not counted either way"
         );
-        gate.clients.insert(2, RedCapability::Capable(false));
+        gate.clients
+            .insert(2, AudioCapability::Settled(AudioDecodes::default()));
         assert_eq!(
-            gate.compute(),
+            gate.compute().red,
             0,
             "a single plain-only client falls the stream back"
         );
         gate.clients.remove(&2);
-        gate.enabled = false;
-        assert_eq!(gate.compute(), 0, "disabled by the server");
+        gate.red = false;
+        assert_eq!(gate.compute().red, 0, "disabled by the server");
+    }
+
+    #[test]
+    fn raw_pcm_goes_out_only_while_every_settled_client_takes_it() {
+        let both = AudioDecodes {
+            red: true,
+            pcm: true,
+        };
+        let mut gate = CodingGate {
+            pcm: true,
+            red: true,
+            distance: 2,
+            clients: HashMap::new(),
+        };
+        let pcm = Coding { pcm: true, red: 0 };
+        let red = Coding { pcm: false, red: 2 };
+        assert_eq!(gate.compute(), Coding::default(), "no clients");
+        gate.clients.insert(1, AudioCapability::Settled(both));
+        assert_eq!(gate.compute(), pcm, "raw samples carry no redundancy");
+        gate.clients.insert(2, AudioCapability::Settled(RED));
+        assert_eq!(gate.compute(), red, "one page without PCM: Opus for all");
+        gate.clients.remove(&2);
+        gate.pcm = false;
+        assert_eq!(gate.compute(), red, "Opus unless the server asks for PCM");
     }
 
     #[test]
@@ -1063,7 +1147,7 @@ mod tests {
             epoch: AtomicU64::new(0),
             clock: Mutex::new(PtsClock::new()),
             bitrate: AtomicI32::new(128000),
-            active_red: AtomicI32::new(0),
+            active: Mutex::new(Coding::default()),
             health: Mutex::new(HealthMonitor::new(RESTART_FLOOR)),
             capture: Mutex::new(None),
         };
@@ -1088,13 +1172,13 @@ mod tests {
         engine.client_joined(1);
         assert_eq!(
             engine.client_capability(1),
-            Some(RedCapability::Capable(false)),
+            Some(AudioCapability::Settled(AudioDecodes::default())),
             "no capture: plain-only until its settings"
         );
-        engine.client_settings(1, true);
+        engine.client_decodes(1, RED);
         assert_eq!(
             engine.client_capability(1),
-            Some(RedCapability::Capable(true))
+            Some(AudioCapability::Settled(RED))
         );
         engine.client_left(1, false).await;
         assert_eq!(engine.client_capability(1), None);
@@ -1118,7 +1202,7 @@ mod tests {
         );
         let engine = AudioEngine::new(Framing::Headered);
         engine.client_joined(7);
-        engine.client_settings(7, true);
+        engine.client_decodes(7, RED);
         let rx = engine.subscribe();
         assert!(
             engine.start().await,
@@ -1148,13 +1232,13 @@ mod tests {
         engine.client_joined(8);
         assert_eq!(
             engine.client_capability(8),
-            Some(RedCapability::Unsettled),
+            Some(AudioCapability::Unsettled),
             "a page joining a running capture settles later"
         );
         tokio::time::sleep(RED_SETTLE + Duration::from_millis(300)).await;
         assert_eq!(
             engine.client_capability(8),
-            Some(RedCapability::Capable(false))
+            Some(AudioCapability::Settled(AudioDecodes::default()))
         );
         assert_eq!(
             engine.active_red_distance(),
