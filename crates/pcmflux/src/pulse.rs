@@ -221,6 +221,23 @@ fn pa_capture_session_open(
     })
 }
 
+/// The buffering a capture asks the sound server for: fragments of `latency_ms`, which the
+/// oldest sample of each waits for before the capture can see it, or of 20 ms where no latency
+/// is asked for, since PipeWire's own default is about two seconds. The rest is the server's.
+fn record_buffer_attr(spec: &Spec, latency_ms: i32) -> BufferAttr {
+    let ms = u64::try_from(latency_ms)
+        .ok()
+        .filter(|&ms| ms > 0)
+        .unwrap_or(20);
+    BufferAttr {
+        maxlength: u32::MAX,
+        tlength: u32::MAX,
+        prebuf: u32::MAX,
+        minreq: u32::MAX,
+        fragsize: spec.usec_to_bytes(MicroSeconds(ms * 1000)) as u32,
+    }
+}
+
 /// Record from the sound server into `run` until a stop is pending, or say why it cannot go on.
 ///
 /// The PulseAudio mainloop must be pumped continuously, so this holds the capture thread:
@@ -249,19 +266,8 @@ pub(crate) fn capture_sessions(
         channels: settings.channels as u8,
     };
 
-    let mut attr = BufferAttr {
-        maxlength: u32::MAX,
-        tlength: u32::MAX,
-        prebuf: u32::MAX,
-        minreq: u32::MAX,
-        fragsize: u32::MAX,
-    };
+    let attr = record_buffer_attr(&spec, settings.latency_ms);
     let adjust_latency = settings.latency_ms > 0;
-    if adjust_latency {
-        attr.fragsize = spec.usec_to_bytes(MicroSeconds(settings.latency_ms as u64 * 1000)) as u32;
-    } else {
-        attr.fragsize = spec.usec_to_bytes(MicroSeconds(20 * 1000)) as u32;
-    }
 
     let device = settings.device_name.as_deref();
 
@@ -692,6 +698,29 @@ mod tests {
     use pulse::channelmap::Position;
 
     use super::*;
+
+    /// The sound server hands the capture its sound in pieces of the latency asked for, so none
+    /// waits there longer than that, and in 20 ms ones where none is asked for.
+    #[test]
+    fn the_sound_server_is_asked_for_fragments_of_the_latency() {
+        let spec = Spec {
+            format: Format::F32le,
+            rate: 48000,
+            channels: 2,
+        };
+        let bytes_per_ms = 48 * 2 * 4;
+        for ms in [2, 5, 10] {
+            let attr = record_buffer_attr(&spec, ms);
+            assert_eq!(attr.fragsize, ms as u32 * bytes_per_ms);
+            assert_eq!(attr.maxlength, u32::MAX);
+        }
+        for unasked in [0, -1] {
+            assert_eq!(
+                record_buffer_attr(&spec, unasked).fragsize,
+                20 * bytes_per_ms
+            );
+        }
+    }
 
     /// Every surround layout the encoder takes has a channel map libpulse parses, with one
     /// position per channel and the front pair, center, and LFE where the encoder reads them.

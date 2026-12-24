@@ -413,6 +413,60 @@ mod tests {
         assert_eq!(marks, vec![vec![0x01, WS_QUIET]]);
     }
 
+    /// A frame leaves with the sample that fills it, and a sound is heard in the packet of the
+    /// frame it began in, later by the encoder's lookahead alone: 2.5 ms, at every duration.
+    #[test]
+    fn a_sound_is_heard_in_its_own_packet_a_lookahead_late() {
+        const LOOKAHEAD: usize = 120;
+        for frame_duration_ms in [5.0, 10.0, 20.0, 40.0] {
+            let mut enc = PushAudioEncoder::new(AudioCaptureSettings {
+                sample_rate: 48000,
+                channels: 2,
+                frame_duration_ms,
+                use_silence_gate: false,
+                ..Default::default()
+            })
+            .expect("encoder");
+            let frame = enc.frame_size_per_channel();
+            let onset = frame * 3 + frame / 4;
+            let mut pcm = vec![0i16; frame * 5 * 2];
+            pcm[onset * 2..].copy_from_slice(
+                &(onset..frame * 5)
+                    .flat_map(|i| {
+                        [if ((i - onset) / 24).is_multiple_of(2) {
+                            16000
+                        } else {
+                            -16000
+                        }; 2]
+                    })
+                    .collect::<Vec<i16>>(),
+            );
+
+            let mut dec = crate::OpusPlaybackDecoder::new(48000, 2).expect("decoder");
+            let mut heard: Vec<i16> = Vec::new();
+            for (pushed, sample) in pcm.chunks(2).enumerate() {
+                enc.push_i16(sample, |packet| {
+                    assert_eq!(
+                        (pushed + 1) % frame,
+                        0,
+                        "a packet waits for no later sample"
+                    );
+                    let bytes = dec.decode_to_pcm(&packet.as_bytes()[2..]).expect("decodes");
+                    heard.extend(bytemuck::cast_slice::<u8, i16>(bytes).iter().step_by(2));
+                });
+            }
+            assert_eq!(heard.len(), frame * 5);
+            let first = heard
+                .iter()
+                .position(|v| v.abs() > 8000)
+                .expect("the sound is heard");
+            assert!(
+                first.abs_diff(onset + LOOKAHEAD) <= 12,
+                "{frame_duration_ms} ms: heard at {first}, begun at {onset}"
+            );
+        }
+    }
+
     /// The same sound pushed as `f32` and as `i16`, in chunks of different sizes, codes to the
     /// same packets: both inputs fill one frame the same way.
     #[test]
