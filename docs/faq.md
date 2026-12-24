@@ -86,6 +86,46 @@ Copy (`Control/Command + C`) and paste (`Control/Command + V`) work on Chromium,
 
 </details>
 
+## How do I lower the audio latency, to play an instrument or use a DAW?
+
+<details>
+  <summary>Open Answer</summary>
+
+In the order of what they gain:
+
+- **Let the application play through JACK or PipeWire**, not the PulseAudio interface, which adds about 20 ms. The two are equally fast. The container images carry `pipewire-jack`: start the application with `pw-jack`, and select JACK in its audio settings.
+- **Turn on `--audio-low-latency-hint` (`SELKIES_AUDIO_LOW_LATENCY_HINT`).** The page then asks the browser for its smallest output buffer, which Chromium-based browsers grant on Linux, on macOS, and on Windows where the audio driver has a shorter one; Firefox and Safari ignore that request. It is off by default, since the sound drops out sooner on a busy client.
+- **Set `--audio-codec` (`SELKIES_AUDIO_CODEC`) to `pcm`** on a fast wired network. The sound is then sent uncompressed, which needs about 3 Mbit/s for stereo for every connected page. It gains a few milliseconds. PCM is a deliberate choice: it stays PCM where the network cannot carry it, and the sound drops out. WebRTC does not support PCM audio and always carries Opus.
+- **Set `--audio-frame-duration-ms` (`SELKIES_AUDIO_FRAME_DURATION_MS`) to `5`**, or to `2.5` with Firefox and JACK, for a few milliseconds less than the default of `10`. The cost is more packets and, with Opus, a little less quality at the same bitrate.
+- **Set `PIPEWIRE_LATENCY` to `128/48000`** in place of the images' `256/48000`, about 2 ms less. Raise it again if the sound crackles.
+- **Give PipeWire realtime priority on the server.** In a container it has none by default: start Docker with `--ulimit rtprio=95` and `--ulimit nice=40`. PipeWire needs both. Without it the sound is the first to suffer when the CPU is busy.
+- **Use a wired network and wired headphones.** The playback buffer grows on an uneven connection such as Wi-Fi, and Bluetooth often adds 100 ms or more.
+
+Use the WebSockets mode, the default: over WebRTC the browser buffers the audio itself, about 30 ms more, and neither `--audio-codec` nor `--audio-low-latency-hint` applies.
+
+Small buffers leave little room for a busy CPU: heavy background jobs, such as backups or builds, on the server or the client may cause crackles while they run. Run them at another time or at a low priority, or turn `--audio-low-latency-hint` off.
+
+`--audio-bitrate` has no effect worth counting on latency. Much of what is left is the browser and the client's audio server: see the next answer.
+
+</details>
+
+## Which browser has the lowest audio latency on a Linux client?
+
+<details>
+  <summary>Open Answer</summary>
+
+Firefox where it plays through JACK, about 25 ms less than Chromium. Without JACK it is Chromium, by up to 10 ms. Chromium has no JACK output, and its ALSA output asks for a buffer of at least 40 ms.
+
+Firefox needs `pipewire-jack` or JACK on the client and a build with JACK in it, which Arch Linux's package is and Mozilla's own builds are not by default. In a profile of its own, add `media.cubeb.backend` in `about:config` as a string with the value `jack`, and set `media.cubeb.sandbox` to `false`. That takes away a layer of protection around Firefox's audio, so keep the profile for Selkies alone. Then start it with the buffer of your sound card:
+
+```bash
+PIPEWIRE_LATENCY=128/48000 pw-jack firefox -P <profile>
+```
+
+`about:support` names the **Audio Backend** in use under **Media**. If there is no sound, connect Firefox's output to the sound card in a patchbay such as `qpwgraph`.
+
+</details>
+
 ## The audio log repeats `spa.audioconvert ... out of buffers on port 0`.
 
 <details>
