@@ -1,0 +1,169 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/**
+ * The delay the client's playback adds, in milliseconds.
+ *
+ * AudioFrameProcessor, the source the WebSockets core hands `addModule`, plays
+ * packets that each carry a marked sample, on a clock of render quanta, and the
+ * time from a packet's arrival to the output of its mark is measured. On a
+ * steady path that is the least reserve, one packet or 10 ms, whichever is less,
+ * at every frame duration and wherever the arrivals fall between the quanta, and
+ * never less however long the path stays steady; on a jittery one the jitter
+ * more; and what a stall adds is given back once the path is steady again, with
+ * nothing concealed on the way. The playback
+ * context is asked for the smallest buffer the browser has where low latency is
+ * on.
+ *
+ * Prints one PASS/FAIL line per check and exits non-zero if any failed.
+ * @module
+ */
+import vm from 'node:vm';
+import { CORE, literal, readSource, workerSource } from './core_source.ts';
+
+const RATE = 48000;
+const QUANTUM = 128;
+/** The sample of a packet that carries its mark: past the fade a dropped packet's head is blended over. */
+const MARK_AT = 100;
+/** One more than the blend after a cut has samples: a mark is one over a multiple of it, so no blended one is whole. */
+const MARK_STEP = 97;
+
+let passed = 0;
+let failed = 0;
+
+/** Prints one check's line and counts it. */
+function check(label: string, ok: boolean, detail = ''): void {
+  if (ok) passed++;
+  else failed++;
+  console.log(`${ok ? 'PASS' : 'FAIL'}  [audio-latency] ${label}  ${detail}`);
+}
+
+/** The fields of AudioFrameProcessor the checks read and drive. */
+interface Processor {
+  underrunSamples: number;
+  enqueue(buffer: ArrayBuffer): void;
+  process(inputs: Float32Array[][], outputs: Float32Array[][], parameters: object): boolean;
+}
+
+type ProcessorClass = new (options: { processorOptions: { channels: number } }) => Processor;
+
+const core = readSource(CORE);
+let registered: ProcessorClass | null = null;
+Object.assign(globalThis, {
+  AudioWorkletProcessor: class {
+    port = { onmessage: null, postMessage: (): void => {} };
+  },
+  registerProcessor: (_name: string, cls: ProcessorClass) => { registered = cls; },
+  sampleRate: RATE,
+});
+vm.runInThisContext(workerSource(core, 'audioWorkletProcessorCode'), { filename: 'audio-worklet.js' });
+if (!registered) throw new Error('the worklet registered no processor');
+const Cls: ProcessorClass = registered;
+
+/** One mark as it was heard: when its packet was due, and how long after that it played. */
+interface Heard {
+  /** Seconds. */
+  due: number;
+  /** Milliseconds. */
+  delay: number;
+}
+
+/**
+ * Plays a stream and measures every packet of it.
+ * @param frame Samples in a packet.
+ * @param seconds How long the stream is.
+ * @param phase Samples the first packet arrives after the clock starts.
+ * @param late Samples packet `i` is late by; packets keep their order, as on a TCP stream.
+ */
+function play(frame: number, seconds: number, phase: number, late: (i: number) => number): { heard: Heard[]; concealed: (from: number) => number } {
+  const processor = new Cls({ processorOptions: { channels: 1 } });
+  const count = Math.floor(seconds * RATE / frame);
+  const heard: Heard[] = [];
+  const underruns: { at: number; samples: number }[] = [];
+  let next = 0, arrival = phase + late(0), before = 0;
+  for (let t = 0; t < seconds * RATE; t += QUANTUM) {
+    while (next < count && arrival <= t) {
+      const packet = new Float32Array(frame);
+      packet[MARK_AT] = next * MARK_STEP + 1;
+      processor.enqueue(packet.buffer);
+      next++;
+      arrival = Math.max(arrival, phase + next * frame + late(next));
+    }
+    const out = new Float32Array(QUANTUM);
+    processor.process([], [[out]], {});
+    for (let i = 0; i < QUANTUM; i++) {
+      if (out[i] < 1 || !Number.isInteger(out[i])) continue;
+      const due = phase + (out[i] - 1) / MARK_STEP * frame;
+      heard.push({ due: due / RATE, delay: (t + i - due - MARK_AT) * 1000 / RATE });
+    }
+    if (processor.underrunSamples > before) {
+      underruns.push({ at: t / RATE, samples: processor.underrunSamples - before });
+      before = processor.underrunSamples;
+    }
+  }
+  return { heard, concealed: (from) => underruns.reduce((sum, u) => sum + (u.at >= from ? u.samples : 0), 0) };
+}
+
+/** The greatest delay of the packets due from `from` to `to`, in seconds of the stream. */
+function worst(heard: Heard[], from: number, to: number): number {
+  const delays = heard.filter((h) => h.due >= from && h.due < to).map((h) => h.delay);
+  return delays.length > 0 ? Math.max(...delays) : Infinity;
+}
+
+const ms = (samples: number): number => samples * 1000 / RATE;
+/** Where the arrivals fall between the quanta: eight offsets over a quantum. */
+const PHASES = Array.from({ length: 8 }, (_, i) => 1 + i * QUANTUM / 8);
+
+/** The checks of one kind of path, over all of it but the first second: from the least delay to the greatest, with nothing concealed. */
+function steady(label: string, frame: number, late: (i: number) => number, least: number, most: number): void {
+  const runs = PHASES.map((phase) => play(frame, 60, phase, late));
+  const delays = [Math.min(...runs.map((r) => r.heard.reduce((d, h) => (h.due >= 1 && h.due < 59 ? Math.min(d, h.delay) : d), Infinity))), worstOf(runs, 1, 59)];
+  check(label, delays[0] >= least && delays[1] <= most && runs.every((r) => r.concealed(0) === 0),
+        `${delays.map((d) => d.toFixed(1)).join(' to ')} ms of ${least.toFixed(1)} to ${most.toFixed(1)}`);
+}
+
+/** The greatest delay in any of `runs` from `from` to `to`. */
+function worstOf(runs: { heard: Heard[] }[], from: number, to: number): number {
+  return Math.max(...runs.map((r) => worst(r.heard, from, to)));
+}
+
+for (const frame of [120, 240, 480, 960, 1920]) {
+  const reserve = Math.min(frame, 480);
+  steady(`a steady path of ${ms(frame)} ms packets costs ${ms(reserve)} ms and no less`, frame, () => 0, ms(reserve), ms(reserve + 2 * QUANTUM));
+}
+steady('4 ms of jitter costs no more than it', 480, (i) => (i * 7919 % 97) / 97 * 192, ms(480), ms(480 + 192 + 2 * QUANTUM));
+
+for (const stall of [30, 60, 90]) {
+  // Every packet due in the stall arrives at its end, at 2 s.
+  const first = 200 - stall / 10;
+  const late = (i: number): number => (i >= first && i < 200 ? (200 - i) * 480 : 0);
+  const runs = PHASES.map((phase) => play(480, 62, phase, late));
+  const delays = [worstOf(runs, 15, 17), worstOf(runs, 58, 61)];
+  const limits = [ms(2 * 480 + 2 * QUANTUM), ms(480 + 2 * QUANTUM)];
+  check(`the delay a ${stall} ms stall adds is given back`, delays.every((d, i) => d <= limits[i]),
+        `${delays.map((d) => d.toFixed(1)).join(' then ')} ms of ${limits.map((l) => l.toFixed(1)).join(' then ')}`);
+  const concealed = Math.max(...runs.map((r) => r.concealed(2.1)));
+  check(`giving back what a ${stall} ms stall added conceals nothing`, concealed === 0, `${ms(concealed).toFixed(1)} ms`);
+}
+
+for (const frame of [120, 480]) {
+  // Three packets on their own are 12 to 24 ms late while the page loads.
+  const at = [0.6, 1.2, 1.8].map((s) => Math.round(s * RATE / frame));
+  const runs = PHASES.map((phase) => play(frame, 14, phase, (i) => (at.includes(i) ? (at.indexOf(i) + 2) * 288 : 0)));
+  // Under 2 ms left over is not worth a seam.
+  const delay = worstOf(runs, 11, 13), limit = ms(480 + 2 * QUANTUM) + 2;
+  check(`what late packets of ${ms(frame)} ms add while the page loads is given back within ten seconds`, delay <= limit,
+        `${delay.toFixed(1)} ms of ${limit.toFixed(1)}`);
+}
+
+for (const [smallest, hint] of [[true, 0], [false, 'interactive']] as const) {
+  const options: unknown = vm.runInThisContext(`(${literal(core, 'playbackContextOptions')})(${smallest})`);
+  check(`the low latency hint ${smallest ? 'on asks for the smallest output buffer' : 'off leaves the output buffer to the browser'}`,
+        JSON.stringify(options) === JSON.stringify({ sampleRate: RATE, latencyHint: hint }), JSON.stringify(options));
+}
+
+console.log(`[audio-latency] ${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

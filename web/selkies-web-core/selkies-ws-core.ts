@@ -354,6 +354,8 @@ const AUDIO_DECODER_PROVEN_MS = 60000;
 let audioDecoderFailures = 0;
 /** Whether audio can be decoded here: the page's policy allows the worker, and it did not fail again after its restart on this connection. */
 const audioDecodable = (): boolean => !workersBlocked() && audioDecoderFailures < 2;
+/** Whether the playback pipeline was built for low latency (`wantsLowLatencyAudio`). */
+let playbackLowLatency = false;
 /** Whether the log already says audio stays off under a policy refusing workers. */
 let audioRefusedNoted = false;
 let canvas: HTMLCanvasElement | null = null;
@@ -893,6 +895,23 @@ const METRICS_INTERVAL_MS = 500;
  * under a target the worklet deepens to.
  */
 const AUDIO_RELAY_CEILING_MS = 80;
+/**
+ * The playback AudioContext, at the rate every Opus packet decodes to. Chromium
+ * grants a hint of 0 as the smallest output buffer the platform runs, where the
+ * default, `interactive`, is the platform's usual one: 128 samples for 512 on
+ * Linux, 128 for 256 on macOS, and on Windows the audio driver's shortest
+ * period, where it has one shorter than 10 ms. Gecko and
+ * WebKit take the hint and do nothing with it.
+ * @param lowLatency Whether to ask for that smallest buffer.
+ * @returns The context's options.
+ */
+const playbackContextOptions = (lowLatency: boolean): AudioContextOptions => ({ sampleRate: 48000, latencyHint: lowLatency ? 0 : 'interactive' });
+/**
+ * Whether to ask the browser for its smallest output buffer
+ * (`audio_low_latency_hint`): off until the setting is on.
+ * @returns True where the setting is on.
+ */
+const wantsLowLatencyAudio = (): boolean => window['audio_low_latency_hint'] === true;
 /**
  * What the server's marks on 0x09 pieces say of the audio's path, each for
  * AUDIO_PATH_HOLD_MS after the newest piece so marked: 'starved' (flag 0x04, a
@@ -8577,12 +8596,14 @@ class WorkerWebSocket {
 
     if (window.isAudioInitializing || !audioDecodable()) return;
     // Kept through a reconnect in place: only the new socket's line to the decoder is new.
-    if (audioDecoderWorker && audioContext && audioContext.state !== 'closed' && audioWorkletNode) {
+    if (audioDecoderWorker && audioContext && audioContext.state !== 'closed' && audioWorkletNode
+        && playbackLowLatency === wantsLowLatencyAudio()) {
       wireSocketToDecoder();
       audioDecoderWorker.postMessage({ type: 'reconnected' });
       return true;
     }
     window.isAudioInitializing = true;
+    playbackLowLatency = wantsLowLatencyAudio();
 
     try {
       if (audioDecoderWorker) {
@@ -8604,11 +8625,8 @@ class WorkerWebSocket {
       audioWorkletProcessorPort = null;
     }
     if (!audioContext) {
-      const contextOptions = {
-        sampleRate: 48000
-      };
       if (!(navigator.audioSession && navigator.audioSession.type === 'play-and-record')) setAudioSessionType('playback');
-      audioContext = new(window.AudioContext || window.webkitAudioContext)(contextOptions);
+      audioContext = new(window.AudioContext || window.webkitAudioContext)(playbackContextOptions(playbackLowLatency));
       console.log('Playback AudioContext initialized. Actual sampleRate:', audioContext.sampleRate, 'Initial state:', audioContext.state);
       const context = audioContext;
       let was = context.state;
@@ -8630,65 +8648,84 @@ class WorkerWebSocket {
         class AudioFrameProcessor extends AudioWorkletProcessor {
             constructor(options) {
                 super();
-                this.channels = (options && options.processorOptions && options.processorOptions.channels) || 2;
+                const given = (options && options.processorOptions) || {};
+                this.channels = given.channels || 2;
                 this.audioBufferQueue = [];
                 this.currentAudioData = null;
                 this.currentDataOffset = 0;
 
-                // Adaptive jitter depth under a fixed drop-oldest ceiling.
-                // Output starts once target packets are queued; a mid-stream
-                // underrun that a late delivery caused deepens the target, a
-                // clean stretch decays it back, and standing depth above it is
-                // trimmed a packet at a time -- so steady latency sits at the
-                // smallest depth the delivery path has recently proven to
-                // hold, and a jittery one (a stall upstream, Gecko routing
-                // the socket through the page's thread) buys the depth it
-                // demonstrably needs. The depths are durations counted in
-                // packets of the frame duration the stream carries (see
-                // _learnFrame), so they mean the same at every setting.
+                // Adaptive jitter buffer, counted in samples per channel. The
+                // reserve is what is still to play when a packet arrives that
+                // came on time: output starts late enough to leave it, a
+                // mid-stream underrun that a late delivery caused deepens it,
+                // and a clean stretch takes back what no arrival of it needed --
+                // so steady latency sits at the least reserve (RESERVE_MIN) where
+                // packets come on time, and a jittery path (a stall upstream,
+                // Gecko routing the socket through the page's thread) buys the
+                // reserve it demonstrably needs. Being durations, the depths
+                // mean the same at every frame duration.
+                const samples = (ms) => Math.round(sampleRate * ms / 1000);
+                this.STEP = samples(5);
+                // Every seam is smoothed over 2 ms: output fades in when priming
+                // ends, the last sample decays to silence when the queue runs
+                // dry, and what follows a cut is blended with what the cut
+                // took -- a step at any of them is a click on tonal content.
+                this.FADE = samples(2);
+                this.fadeIn = 0;
+                this.fadeOut = 0;
+                this.lastOut = new Float32Array(Math.max(this.channels, 8));
                 this.frameSamples = 0;
                 this.path = 'wide';
-                this.targetBeforeNarrowed = 2;
-                this._learnFrame(480);
-                this.target = this.TARGET_MIN;
+                this._learnFrame(samples(10));
+                this.reserveBeforeNarrowed = this.reserve;
+                // Samples per channel queued, the packet playing included.
+                this.held = 0;
                 this.priming = true;
-                this.overCount = 0;
+                // Output samples since the newest packet arrived, while priming.
+                this.waited = 0;
+                // The calls into the trim window and into the clean stretch, and
+                // the least that was held as a packet of each arrived.
+                this.trimCount = 0;
+                this.trimMargin = Infinity;
                 this.cleanCount = 0;
-                // Packets left at the moment one is pulled, tracked at its
-                // minimum: the slack that proves a shallower target safe.
-                // Pulls since the last arrival are held apart and committed
-                // by the next one, unless the sender went quiet between them,
-                // since a drain into its silence proves nothing about the
-                // delivery.
-                this.shiftSlackMin = Infinity;
-                this.drainSlackMin = Infinity;
+                this.cleanMargin = Infinity;
+                // Calls a stretch must stay clean for its reserve to shrink:
+                // doubled by every underrun, so a path with a rare late packet
+                // is probed ever more rarely, not once per stretch.
+                this.CLEAN_MIN = 2000;
+                this.CLEAN_MAX = 64000;
+                this.cleanNeeded = this.CLEAN_MIN;
+                // The first calls that play are the page loading: what runs dry
+                // among them is no measure of the path, so it doubles nothing,
+                // and a short clean stretch takes the reserve it bought back.
+                this.settling = 5000;
                 // The server says when its silence gate closes (a bare quiet
                 // mark): what is queued then plays out at once, however short,
                 // instead of waiting for packets that are not coming, and
                 // running dry after it is the sender's silence. An underrun is
                 // judged by what ends it, since the mark can trail the last
                 // packet by up to a frame: a packet means a late delivery,
-                // which deepens the target, and the mark means silence. The
+                // which deepens the reserve, and the mark means silence. The
                 // frame the server sends right behind the mark, carrying the
                 // end of the sound, is marked too (\`ending\`): it is appended
                 // to the sound, and whatever it ends is silence as well.
                 this.senderQuiet = false;
                 this.underrunPending = false;
                 this.pendingUnderrunSamples = 0;
+                // Samples of the underrun being judged: sound the sender never
+                // captured, or the client's output skipping ahead, moves every
+                // arrival after it as well and a deeper reserve would only add
+                // delay, while a late packet leaves those after it on time.
+                this.suspect = 0;
+                // What a packet on time would find left, as output last started:
+                // the reserve and up to a call more. Over that a packet came early,
+                // as they do behind a late one, and the reserve alone is counted.
+                this.primedAt = 0;
 
-                // Concealment counters: zero-filled samples output on underrun, and
-                // packets dropped by the drop-oldest ring when the queue overflows.
+                // Concealment counters, in samples: zero-filled output on
+                // underrun, and what was cut from the queue.
                 this.underrunSamples = 0;
-                this.droppedOldest = 0;
-                // Every seam is smoothed over 2 ms: output fades in when priming
-                // ends, the last sample decays to silence when the queue runs
-                // dry, and a dropped packet's head is blended into the head of
-                // the one after it -- a step at any of them is a click on tonal
-                // content.
-                this.FADE = Math.round(sampleRate * 0.002);
-                this.fadeIn = 0;
-                this.fadeOut = 0;
-                this.lastOut = new Float32Array(Math.max(this.channels, 8));
+                this.droppedSamples = 0;
                 // Output RMS accumulator (channel 0), reported with each stats reply.
                 this._levelAcc = 0;
                 this._levelCount = 0;
@@ -8697,27 +8734,25 @@ class WorkerWebSocket {
 
                 this.enqueue = (buffer, ending) => {
                     const pcmData = new Float32Array(buffer);
-                    this._learnFrame(pcmData.length / this.channels);
+                    const frames = pcmData.length / this.channels;
+                    this._learnFrame(frames);
                     if (ending) {
                         this.underrunPending = false;
                         this.pendingUnderrunSamples = 0;
                         this.senderQuiet = true;
                     } else {
-                        if (this.underrunPending) {
-                            this.underrunPending = false;
-                            this.target = Math.min(this.target + this.STEP, this._ceiling());
-                            this.underrunSamples += this.pendingUnderrunSamples;
-                            this.pendingUnderrunSamples = 0;
-                            this.cleanCount = 0;
-                            this.shiftSlackMin = Infinity;
-                            this.drainSlackMin = Infinity;
+                        if (this.underrunPending) this._judge();
+                        // An arrival after the sender's pause says nothing of the delivery.
+                        else if (!this.senderQuiet && !this.priming) {
+                            this.trimMargin = Math.min(this.trimMargin, this.held);
+                            this.cleanMargin = Math.min(this.cleanMargin, this.held);
                         }
-                        if (this.senderQuiet) this.senderQuiet = false;
-                        else if (this.drainSlackMin < this.shiftSlackMin) this.shiftSlackMin = this.drainSlackMin;
+                        this.senderQuiet = false;
                     }
-                    this.drainSlackMin = Infinity;
-                    if (this.audioBufferQueue.length >= (this.path === 'starved' ? this.MAX_STARVED_PACKETS : this.MAX_BUFFER_PACKETS)) this._dropHead();
+                    if (this.held + frames > this._ceiling() + frames + this.HEADROOM) this._cut(frames);
                     this.audioBufferQueue.push(pcmData);
+                    this.held += frames;
+                    this.waited = 0;
                 };
                 const receive = (data) => {
                     if (!data) return;
@@ -8728,6 +8763,7 @@ class WorkerWebSocket {
                         this.senderQuiet = true;
                         this.underrunPending = false;
                         this.pendingUnderrunSamples = 0;
+                        if (this.suspect > 0) this._deepen();
                     }
                 };
                 this.port.onmessage = (event) => {
@@ -8740,7 +8776,6 @@ class WorkerWebSocket {
                         // reach this processor whatever the page's thread is doing.
                         event.data.port.onmessage = (m) => receive(m.data);
                     } else if (event.data.type === 'getBufferSize') {
-                        const bufferMillis = this.audioBufferQueue.reduce((total, buf) => total + (buf.length / this.channels / sampleRate) * 1000, 0);
                         const level = this._levelCount > 0 ? Math.sqrt(this._levelAcc / this._levelCount) : 0;
                         this._levelAcc = 0;
                         this._levelCount = 0;
@@ -8749,9 +8784,9 @@ class WorkerWebSocket {
                         this.port.postMessage({
                             type: 'audioBufferSize',
                             size: this.audioBufferQueue.length,
-                            durationMs: bufferMillis,
+                            durationMs: this.held * 1000 / sampleRate,
                             underrunSamples: this.underrunSamples,
-                            droppedOldest: this.droppedOldest,
+                            droppedOldest: Math.round(this.droppedSamples / this.frameSamples),
                             level: level,
                             peak: peak
                         });
@@ -8771,22 +8806,21 @@ class WorkerWebSocket {
                 const samplesPerBuffer = output[0].length;
 
                 if (this.priming) {
-                    const held = this.audioBufferQueue.length;
-                    if (held < this.target && !(this.senderQuiet && held > 0)) {
+                    // The next packet is due a packet's length after the newest,
+                    // so starting now leaves the reserve once the two together
+                    // cover it and that packet.
+                    const covered = this.held + Math.min(this.waited, this.frameSamples);
+                    if (this.held === 0 || (covered < this.reserve + this.frameSamples && !this.senderQuiet)) {
+                        this.waited += samplesPerBuffer;
+                        if (this.underrunPending) this.pendingUnderrunSamples += samplesPerBuffer;
                         this._silence(output, 0);
                         return true;
                     }
                     this.priming = false;
+                    this.primedAt = covered - this.frameSamples;
+                    if (this.primedAt > this.reserve + samplesPerBuffer) this.primedAt = this.reserve;
                     this.fadeIn = this.FADE;
                     this.fadeOut = 0;
-                }
-
-                if (this.audioBufferQueue.length === 0 && this.currentAudioData === null) {
-                    this.fadeOut = this.FADE;
-                    this._silence(output, 0);
-                    // Full-buffer concealment.
-                    this._reprime(samplesPerBuffer);
-                    return true;
                 }
 
                 let data = this.currentAudioData;
@@ -8794,20 +8828,17 @@ class WorkerWebSocket {
 
                 for (let sampleIndex = 0; sampleIndex < samplesPerBuffer; sampleIndex++) {
                     if (!data || offset >= data.length) {
-                        if (this.audioBufferQueue.length > 0) {
-                            const slack = this.audioBufferQueue.length - 1;
-                            if (slack < this.drainSlackMin) this.drainSlackMin = slack;
-                            data = this.currentAudioData = this.audioBufferQueue.shift();
-                            offset = this.currentDataOffset = 0;
-                        } else {
+                        if (this.audioBufferQueue.length === 0) {
                             this.currentAudioData = null;
                             this.currentDataOffset = 0;
+                            this.held = 0;
                             this.fadeOut = this.FADE;
                             this._silence(output, sampleIndex);
-                            // Partial concealment.
                             this._reprime(samplesPerBuffer - sampleIndex);
                             return true;
                         }
+                        data = this.currentAudioData = this.audioBufferQueue.shift();
+                        offset = this.currentDataOffset = 0;
                     }
 
                     const gain = this.fadeIn > 0 ? (this.FADE - this.fadeIn-- + 1) / (this.FADE + 1) : 1;
@@ -8822,34 +8853,43 @@ class WorkerWebSocket {
                     this._levelCount++;
                 }
 
+                this.held -= samplesPerBuffer;
+                if (this.settling > 0) this.settling--;
                 this.currentDataOffset = offset;
                 if (data && offset >= data.length) {
                     this.currentAudioData = null;
                     this.currentDataOffset = 0;
                 }
 
-                // Reclaims latency: depth held above target is a standing
-                // delay, dropped one packet per window; long clean runs
-                // shrink the target.
-                if (this.audioBufferQueue.length > this.target) {
-                    if (++this.overCount >= 250) {
-                        this._dropHead();
-                        this.overCount = 0;
+                // Reclaims latency: what every arrival of a window found over
+                // the reserve is a standing delay, cut in one seam. It takes a
+                // step of it, since arrivals land anywhere between two calls.
+                if (++this.trimCount >= 250) {
+                    if (this.suspect > 0 && this.trimMargin !== Infinity) {
+                        // The packets since came back ahead of the one that ended
+                        // the underrun: it was late, and not the sound shorter.
+                        if (this.trimMargin - this.primedAt >= this.FADE) this._deepen();
+                        this.suspect = 0;
                     }
-                } else {
-                    this.overCount = 0;
+                    const over = this.trimMargin - this.reserve;
+                    if (over !== Infinity && over >= this.STEP) this._cut(over);
+                    this._restartTrim();
                 }
                 // A clean stretch on a starved path is shorter: the deeper
-                // target it bought is held only while it keeps proving needed.
-                if (++this.cleanCount >= (this.path === 'starved' ? 750 : 2000)) {
-                    this.cleanCount = 0;
-                    // Decay only over proven slack: a whole packet must have
-                    // stayed spare at every pull, else a shallower target is
-                    // a periodic audible probe rather than a reclaim.
-                    if (this.target > this.TARGET_MIN && this.shiftSlackMin >= 2 * this.STEP) {
-                        this.target = Math.max(this.TARGET_MIN, this.target - this.STEP);
+                // reserve it bought is held only while it keeps proving needed.
+                if (++this.cleanCount >= (this.path === 'starved' || this.settling > 0 ? 750 : this.cleanNeeded)) {
+                    // Shrinks only over proven slack: every arrival must have
+                    // left it spare, else a smaller reserve is a periodic
+                    // audible probe rather than a reclaim.
+                    const spare = Math.min(this.cleanMargin, this.reserve) - this.RESERVE_MIN;
+                    if (spare >= this.FADE) {
+                        const step = Math.min(spare, this.STEP);
+                        this.reserve -= step;
+                        this._cut(step);
+                        this._restartTrim();
                     }
-                    this.shiftSlackMin = Infinity;
+                    this.cleanCount = 0;
+                    this.cleanMargin = Infinity;
                 }
 
                 return true;
@@ -8872,84 +8912,133 @@ class WorkerWebSocket {
             }
 
             /**
-             * Drops the oldest queued packet, blending its head into the head
-             * of the packet after it: the dropped head continues whatever
-             * played before it, so the seam starts where the audio left off.
+             * Takes the next \`frames\` samples per channel off the queue.
+             * @param {number} frames No more than is held.
+             * @returns {Float32Array} Them, interleaved.
              */
-            _dropHead() {
-                const gone = this.audioBufferQueue.shift();
-                this.droppedOldest++;
-                const next = this.audioBufferQueue[0];
-                if (!gone || !next) return;
-                const ch = this.channels;
-                const frames = Math.min(this.FADE, gone.length / ch, next.length / ch);
-                for (let f = 0; f < frames; f++) {
-                    const w = (f + 1) / (frames + 1);
-                    for (let c = 0; c < ch; c++) {
-                        const i = f * ch + c;
-                        next[i] = gone[i] + (next[i] - gone[i]) * w;
-                    }
+            _take(frames) {
+                const taken = new Float32Array(frames * this.channels);
+                for (let at = 0; at < taken.length;) {
+                    const head = this.currentAudioData
+                        ? this.currentAudioData.subarray(this.currentDataOffset) : this.audioBufferQueue.shift();
+                    const part = head.subarray(0, taken.length - at);
+                    taken.set(part, at);
+                    at += part.length;
+                    this.currentAudioData = part.length < head.length ? head.subarray(part.length) : null;
+                    this.currentDataOffset = 0;
                 }
+                this.held -= frames;
+                return taken;
+            }
+
+            /**
+             * Cuts the next \`frames\` samples per channel out of what is held,
+             * blending their head into the head of what follows: it continues
+             * whatever played before the cut, so the seam starts where the
+             * audio left off. A cut shorter than the blend, or that leaves less
+             * than one, is not made.
+             * @param {number} frames Samples per channel to cut.
+             */
+            _cut(frames) {
+                if (frames < this.FADE || this.held < frames + this.FADE) return;
+                const gone = this._take(frames);
+                const next = this._take(this.FADE);
+                this.droppedSamples += frames;
+                this.trimMargin -= frames;
+                this.cleanMargin -= frames;
+                const ch = this.channels;
+                for (let i = 0; i < next.length; i++) {
+                    next[i] = gone[i] + (next[i] - gone[i]) * (Math.floor(i / ch) + 1) / (this.FADE + 1);
+                }
+                if (this.currentAudioData) this.audioBufferQueue.unshift(this.currentAudioData);
+                this.currentAudioData = next;
+                this.held += this.FADE;
+            }
+
+            /**
+             * Deepens the reserve after an underrun a late packet ended, by how
+             * late the packet was, a step at the least and two at the most: one
+             * long stall is no measure of the path.
+             */
+            _deepen() {
+                const late = Math.min(Math.max(this.suspect, this.STEP), 2 * this.STEP);
+                this.reserve = Math.min(this.reserve + late, this._ceiling());
+                this.suspect = 0;
+                if (this.settling === 0) this.cleanNeeded = Math.min(2 * this.cleanNeeded, this.CLEAN_MAX);
+                this.cleanCount = 0;
+                this.cleanMargin = Infinity;
+            }
+
+            /**
+             * Takes an underrun that a packet ended: output primes again with the
+             * reserve as it is, and the trim window after it tells whether the
+             * packet was late. A second one within that window, or one on a
+             * starved path, deepens the reserve at once.
+             */
+            _judge() {
+                const again = this.suspect > 0;
+                this.suspect += this.pendingUnderrunSamples;
+                this.underrunSamples += this.pendingUnderrunSamples;
+                this.underrunPending = false;
+                this.pendingUnderrunSamples = 0;
+                this.cleanCount = 0;
+                this.cleanMargin = Infinity;
+                if (again || this.path === 'starved') this._deepen();
+            }
+
+            /** Starts a trim window anew. */
+            _restartTrim() {
+                this.trimCount = 0;
+                this.trimMargin = Infinity;
             }
 
             /**
              * Restarts priming after the queue ran dry: after the quiet mark
              * that is the sender's silence, otherwise what ends it says
-             * whether the target deepens.
+             * whether the reserve deepens.
              * @param {number} samples Samples zero-filled when it ran dry.
              */
             _reprime(samples) {
                 this.priming = true;
-                this.overCount = 0;
+                this._restartTrim();
                 if (this.senderQuiet) return;
                 this.underrunPending = true;
                 this.pendingUnderrunSamples += samples;
             }
 
             /**
-             * Sizes the depths for packets of \`frames\` samples per
-             * channel. A target of N packets starts output once N are
-             * queued, which leaves N - 1 packets of arrival slack behind the
-             * one playing, so the durations are slack: the target keeps its
-             * floor of two packets, deepens and decays in steps of 5 ms, and
-             * stops once 50 ms of slack is reached, with the drop-oldest
-             * ceiling 20 ms above that, each rounded up to whole packets --
-             * two, six, one, and eight at the default 10 ms frame.
+             * Sizes the reserve for packets of \`frames\` samples per channel, starting it
+             * over: at one packet, or 10 ms where that is less. It never shrinks under
+             * that, and may deepen to 50 ms, or while the path starves the audio to within
+             * 20 ms of ${AUDIO_STARVED_CEILING_MS} ms; 20 ms over that and the packet
+             * arriving, the oldest samples are cut.
              * @param {number} frames Samples per channel in one packet.
              */
             _learnFrame(frames) {
                 if (!(frames > 0) || frames === this.frameSamples) return;
                 this.frameSamples = frames;
-                const ms = frames * 1000 / sampleRate;
-                const packets = (d) => Math.max(1, Math.ceil(d / ms - 1e-9));
-                this.TARGET_MIN = 2;
-                this.TARGET_MAX = 1 + packets(50);
-                this.STEP = packets(5);
-                this.MAX_BUFFER_PACKETS = this.TARGET_MAX + packets(20);
-                // While the path starves the audio, as far as ${AUDIO_STARVED_CEILING_MS} ms
-                // with the drop-oldest ceiling 20 ms over it.
-                this.TARGET_STARVED = 1 + packets(${AUDIO_STARVED_CEILING_MS} - 20);
-                this.MAX_STARVED_PACKETS = this.TARGET_STARVED + packets(20);
-                if (this.target !== undefined) {
-                    this.target = Math.min(Math.max(this.target, this.TARGET_MIN), this._ceiling());
-                }
+                this.HEADROOM = Math.round(sampleRate * 0.02);
+                this.RESERVE_MIN = Math.min(frames, Math.round(sampleRate * 0.01));
+                this.RESERVE_MAX = Math.max(Math.round(sampleRate * 0.05), frames);
+                this.RESERVE_STARVED = Math.round(sampleRate * (${AUDIO_STARVED_CEILING_MS} - 20) / 1000);
+                this.reserve = this.RESERVE_MIN;
             }
 
-            /** How deep the target may go: further while the path starves the audio. */
+            /** How deep the reserve may go: further while the path starves the audio. */
             _ceiling() {
-                return this.path === 'starved' ? this.TARGET_STARVED : this.TARGET_MAX;
+                return this.path === 'starved' ? this.RESERVE_STARVED : this.RESERVE_MAX;
             }
 
             /**
              * The server's word, through the socket, on the audio's path
              * (AUDIO_PATH_HOLD_MS): 'starved', 'narrowed' or 'wide'. Starved, an
-             * underrun deepens the target past the ceiling a jittery path is held
-             * to, and the clean stretch that decays it is shorter; starved no
-             * more but still narrowed, the target and the queue go back under
-             * that ceiling. Wide again, the target goes back to the depth it held
-             * before the path narrowed, and what is queued past it is let go at
-             * once rather than a packet a window, so the depth after a narrowed
-             * path widens again is the one before.
+             * underrun deepens the reserve past the ceiling a jittery path is
+             * held to, and the clean stretch that shrinks it is shorter; starved
+             * no more but still narrowed, the reserve and the queue go back
+             * under that ceiling. Wide again, the reserve goes back to what it
+             * was before the path narrowed, and what is held past it is cut at
+             * once, so the delay after a narrowed path widens again is the one
+             * before.
              * @param {string} path The path as the socket reads it now.
              */
             _path(path) {
@@ -8957,17 +9046,18 @@ class WorkerWebSocket {
                 const was = this.path;
                 this.path = path;
                 if (was === 'wide') {
-                    this.targetBeforeNarrowed = this.target;
+                    this.reserveBeforeNarrowed = this.reserve;
                     return;
                 }
                 if (path === 'starved') return;
-                const target = path === 'wide' ? Math.max(this.targetBeforeNarrowed, this.TARGET_MIN) : this.TARGET_MAX;
-                this.target = Math.min(this.target, target, this.TARGET_MAX);
-                const keep = path === 'wide' ? this.target : this.MAX_BUFFER_PACKETS;
-                while (this.audioBufferQueue.length > keep) this._dropHead();
-                this.overCount = 0;
+                const reserve = path === 'wide' ? Math.max(this.reserveBeforeNarrowed, this.RESERVE_MIN) : this.RESERVE_MAX;
+                this.reserve = Math.min(this.reserve, reserve, this.RESERVE_MAX);
+                this._cut(this.held - this.reserve - this.frameSamples - (path === 'wide' ? 0 : this.HEADROOM));
+                this._restartTrim();
+                this.suspect = 0;
                 this.cleanCount = 0;
-                this.shiftSlackMin = Infinity;
+                this.cleanMargin = Infinity;
+                this.cleanNeeded = this.CLEAN_MIN;
             }
         }
         registerProcessor('audio-frame-processor', AudioFrameProcessor);
@@ -9027,6 +9117,8 @@ class WorkerWebSocket {
     } finally {
       window.isAudioInitializing = false;
     }
+    // The server's settings came while the pipeline was being built.
+    if (audioContext && playbackLowLatency !== wantsLowLatencyAudio()) return initializeAudio();
   }
 
   /** Reinitializes the audio decoder in its worker, building the whole pipeline first if it is missing. */
@@ -10371,6 +10463,8 @@ class WorkerWebSocket {
               }
               followMachineTrouble(machineTroubleOf(obj.settings));
               const changes = sanitizeAndStoreSettings(obj.settings);
+              // Rebuilds the playback pipeline where it was built for the other latency.
+              if (audioContext && playbackLowLatency !== wantsLowLatencyAudio()) void initializeAudio();
               if (typeof window['encoder'] === 'string' && window['encoder'] !== currentEncoderMode) {
                   const newEnc = window['encoder'];
                   console.log(`Server settings switch encoder ${currentEncoderMode} -> ${newEnc}.`);
