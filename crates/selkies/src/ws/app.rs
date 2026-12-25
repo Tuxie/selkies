@@ -430,6 +430,8 @@ pub struct PushAudioHost {
     /// What each page said about Opus+RED, and when it joined.
     clients: Mutex<HashMap<ClientId, (AudioCapability, std::time::Instant)>>,
     sample_rate: u32,
+    /// The duration of one packet, in milliseconds.
+    packet_ms: f64,
     /// The channels the encoder codes; a two-channel frame of a surround stream is its stereo
     /// companion.
     channels: usize,
@@ -449,6 +451,7 @@ impl PushAudioHost {
             ..settings
         };
         let sample_rate = settings.sample_rate;
+        let packet_ms = settings.frame_duration_ms;
         let red_distance = settings.red_distance.max(0) as usize;
         let mut encoder = PushAudioEncoder::new(settings)?;
         encoder.set_red_distance(0);
@@ -468,6 +471,7 @@ impl PushAudioHost {
             red_distance,
             clients: Mutex::new(HashMap::new()),
             sample_rate,
+            packet_ms,
             channels,
         }))
     }
@@ -566,6 +570,14 @@ impl Audio for PushAudioHost {
 
     fn set_bitrate(&self, bps: i32) {
         let _ = self.encoder.lock().set_bitrate(bps);
+    }
+
+    /// Nothing: the application's encoder keeps the coding and the packet duration it was
+    /// opened with.
+    fn set_format(&self, _codec: Option<&str>, _frame_ms: Option<&str>) {}
+
+    fn fixed_packet_ms(&self) -> Option<String> {
+        Some(self.packet_ms.to_string())
     }
 
     fn red_distance(&self) -> usize {

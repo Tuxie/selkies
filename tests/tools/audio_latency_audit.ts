@@ -45,11 +45,12 @@ function check(label: string, ok: boolean, detail = ''): void {
 /** The fields of AudioFrameProcessor the checks read and drive. */
 interface Processor {
   underrunSamples: number;
+  port: { onmessage: ((event: { data: unknown }) => void) | null };
   enqueue(buffer: ArrayBuffer): void;
   process(inputs: Float32Array[][], outputs: Float32Array[][], parameters: object): boolean;
 }
 
-type ProcessorClass = new (options: { processorOptions: { channels: number } }) => Processor;
+type ProcessorClass = new (options: { processorOptions: { channels: number; reserveMs: number } }) => Processor;
 
 const core = readSource(CORE);
 let registered: ProcessorClass | null = null;
@@ -78,14 +79,19 @@ interface Heard {
  * @param seconds How long the stream is.
  * @param phase Samples the first packet arrives after the clock starts.
  * @param late Samples packet `i` is late by; packets keep their order, as on a TCP stream.
+ * @param reserveMs The reserve the user picked, 0 for none.
+ * @param picks Reserves picked while it plays, each `at` a second of the stream.
  */
-function play(frame: number, seconds: number, phase: number, late: (i: number) => number): { heard: Heard[]; concealed: (from: number) => number } {
-  const processor = new Cls({ processorOptions: { channels: 1 } });
+function play(frame: number, seconds: number, phase: number, late: (i: number) => number, reserveMs = 0,
+              picks: { at: number; reserveMs: number }[] = []): { heard: Heard[]; concealed: (from: number) => number } {
+  const processor = new Cls({ processorOptions: { channels: 1, reserveMs } });
   const count = Math.floor(seconds * RATE / frame);
   const heard: Heard[] = [];
   const underruns: { at: number; samples: number }[] = [];
   let next = 0, arrival = phase + late(0), before = 0;
+  const waiting = [...picks];
   for (let t = 0; t < seconds * RATE; t += QUANTUM) {
+    if (waiting.length > 0 && t >= waiting[0].at * RATE) processor.port.onmessage?.({ data: { reserveMs: waiting.shift()!.reserveMs } });
     while (next < count && arrival <= t) {
       const packet = new Float32Array(frame);
       packet[MARK_AT] = next * MARK_STEP + 1;
@@ -150,6 +156,34 @@ for (const stall of [30, 60, 90]) {
   check(`giving back what a ${stall} ms stall added conceals nothing`, concealed === 0, `${ms(concealed).toFixed(1)} ms`);
 }
 
+for (const reserve of [20, 40, 80, 160]) {
+  // The first stall is just inside what is picked, and the second comes after a clean minute.
+  const late = (i: number): number => {
+    for (const end of [200, 6200]) if (i >= end - reserve / 10 + 1 && i < end) return (end - i) * 480;
+    return 0;
+  };
+  const runs = PHASES.map((phase) => play(480, 64, phase, late, reserve));
+  const concealed = Math.max(...runs.map((r) => r.concealed(0)));
+  check(`a picked reserve of ${reserve} ms rides out a stall inside it, also after a clean minute`, concealed === 0, `${ms(concealed).toFixed(1)} ms concealed`);
+  const delay = worstOf(runs, 50, 58), limit = reserve + 5 + ms(2 * QUANTUM);
+  check(`a picked reserve of ${reserve} ms costs that much delay`, delay >= reserve && delay <= limit, `${delay.toFixed(1)} ms of ${limit.toFixed(1)}`);
+  const without = Math.max(...PHASES.map((phase) => play(480, 64, phase, late).concealed(0)));
+  check(`without it the same ${reserve - 10} ms stalls are heard`, without > 0, `${ms(without).toFixed(1)} ms concealed`);
+}
+
+{
+  // 80 ms picked at 5 s and dropped at 30 s, with a 70 ms stall at 15 s and none after.
+  const late = (i: number): number => (i >= 1494 && i < 1500 ? (1500 - i) * 480 : 0);
+  const picks = [{ at: 5, reserveMs: 80 }, { at: 30, reserveMs: 0 }];
+  const runs = PHASES.map((phase) => play(480, 100, phase, late, 0, picks));
+  const held = Math.min(...runs.flatMap((r) => r.heard.filter((h) => h.due >= 7 && h.due < 14).map((h) => h.delay)));
+  const before = worstOf(runs, 3, 4.5), after = worstOf(runs, 90, 98);
+  check('a reserve picked while the sound plays is held from then on', before < 20 && held >= 80, `${before.toFixed(1)} then ${held.toFixed(1)} ms`);
+  const concealed = Math.max(...runs.map((r) => r.concealed(7)));
+  check('it rides out a stall inside it, and dropping it conceals nothing', concealed === 0, `${ms(concealed).toFixed(1)} ms concealed`);
+  check('and is given back once dropped', after < 20, `${after.toFixed(1)} ms`);
+}
+
 for (const frame of [120, 480]) {
   // Three packets on their own are 12 to 24 ms late while the page loads.
   const at = [0.6, 1.2, 1.8].map((s) => Math.round(s * RATE / frame));
@@ -167,10 +201,10 @@ for (const [smallest, hint] of [[true, 0], [false, 'interactive']] as const) {
 }
 
 {
-  const fits = (hint: unknown, channels: unknown): unknown => {
+  const fits = (hint: unknown, channels: unknown, overWebTransport = false): unknown => {
     Object.assign(globalThis, { window: { audio_low_latency_hint: hint, audio_channels: channels } });
     return vm.runInThisContext(`(() => {
-      const playbackLowLatency = false, playbackChannels = 2;
+      const playbackLowLatency = false, playbackChannels = 2, webTransportWanted = ${overWebTransport};
       ${declaration(core, 'getAudioChannelCount')}
       const wantsLowLatencyAudio = ${literal(core, 'wantsLowLatencyAudio')};
       return (${literal(core, 'playbackFitsSettings')})();
@@ -179,6 +213,7 @@ for (const [smallest, hint] of [[true, 0], [false, 'interactive']] as const) {
   check('a pipeline built before the settings came stays for low latency off and stereo', fits(undefined, undefined) === true && fits(false, 2) === true);
   check('and is rebuilt for a mono or surround session, whose raw samples it would misread', fits(false, 1) === false && fits(false, 6) === false);
   check('and for low latency on', fits(true, 2) === false);
+  check('but not in the WebTransport mode, which takes no hint', fits(true, 2, true) === true);
 }
 
 console.log(`[audio-latency] ${passed} passed, ${failed} failed`);

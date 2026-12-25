@@ -214,6 +214,10 @@ impl Audio for EngineAudio {
         self.0.set_bitrate(bps);
     }
 
+    fn set_format(&self, codec: Option<&str>, frame_ms: Option<&str>) {
+        drop(self.0.set_format(codec, frame_ms));
+    }
+
     fn red_distance(&self) -> usize {
         usize::try_from(self.0.active_red_distance()).unwrap_or(0)
     }

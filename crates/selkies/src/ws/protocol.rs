@@ -190,6 +190,8 @@ pub struct ClientSettings {
     pub manual_width: Option<i64>,
     pub manual_height: Option<i64>,
     pub audio_bitrate: Option<i64>,
+    pub audio_codec: Option<String>,
+    pub audio_frame_duration_ms: Option<String>,
     pub initial_client_width: Option<i64>,
     pub initial_client_height: Option<i64>,
     pub jpeg_quality: Option<i64>,
@@ -314,6 +316,8 @@ impl ClientSettings {
             manual_width: get_int("manual_width")?,
             manual_height: get_int("manual_height")?,
             audio_bitrate: get_int("audio_bitrate")?,
+            audio_codec: get_str("audio_codec"),
+            audio_frame_duration_ms: get_str("audio_frame_duration_ms"),
             initial_client_width: get_int("initialClientWidth")?,
             initial_client_height: get_int("initialClientHeight")?,
             jpeg_quality: get_int("jpeg_quality")?,
@@ -366,6 +370,8 @@ impl ClientSettings {
             "use_cpu" => self.use_cpu.map(Json::from),
             "cpu_encode_threading" => self.cpu_encode_threading.map(Json::from),
             "audio_bitrate" => self.audio_bitrate.map(Json::from),
+            "audio_codec" => self.audio_codec.clone().map(Json::from),
+            "audio_frame_duration_ms" => self.audio_frame_duration_ms.clone().map(Json::from),
             _ => None,
         }
     }
@@ -395,6 +401,8 @@ impl ClientSettings {
             "use_cpu" => self.use_cpu = None,
             "cpu_encode_threading" => self.cpu_encode_threading = None,
             "audio_bitrate" => self.audio_bitrate = None,
+            "audio_codec" => self.audio_codec = None,
+            "audio_frame_duration_ms" => self.audio_frame_duration_ms = None,
             _ => {}
         }
     }
@@ -431,6 +439,10 @@ impl ClientSettings {
                 "use_cpu" => out.use_cpu = self.use_cpu,
                 "cpu_encode_threading" => out.cpu_encode_threading = self.cpu_encode_threading,
                 "audio_bitrate" => out.audio_bitrate = self.audio_bitrate,
+                "audio_codec" => out.audio_codec.clone_from(&self.audio_codec),
+                "audio_frame_duration_ms" => out
+                    .audio_frame_duration_ms
+                    .clone_from(&self.audio_frame_duration_ms),
                 _ => {}
             }
         }

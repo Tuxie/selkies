@@ -92,6 +92,7 @@ const SECTIONS: &[Section] = &[
             "audio_enabled",
             "audio_bitrate",
             "audio_codec",
+            "audio_target_buffer_ms",
             "audio_low_latency_hint",
             "audio_channels",
             "audio_device_name",

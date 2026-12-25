@@ -189,6 +189,7 @@ import webTransportSocketSource from './lib/webtransport-socket.ts?raw';
 import type { WebTransportOutcome } from './lib/webtransport-socket.ts';
 import { createStripeClock } from './lib/stripe-clock.ts';
 import { createChunkStamp } from './lib/chunk-stamp.ts';
+import { audioPacketFor, audioReserveFor } from './lib/audio-buffer.ts';
 import { createFrameFit } from './lib/fit-frame.ts';
 import { createPresentMeter, watchVideo } from './lib/present-meter.ts';
 import { FRAMERATE_DISPLAY, requestedFramerate, watchDisplayRefresh } from './lib/display-refresh.ts';
@@ -367,6 +368,8 @@ let playbackLowLatency = false;
 let playbackChannels = 2;
 /** Whether the playback pipeline is the one the settings ask for now. */
 const playbackFitsSettings = (): boolean => playbackLowLatency === wantsLowLatencyAudio() && playbackChannels === getAudioChannelCount();
+/** Rebuilds the playback pipeline where it was built for other settings; set once a socket opens. */
+let refitAudio = (): void => {};
 /** Whether the log already says audio stays off under a policy refusing workers. */
 let audioRefusedNoted = false;
 let canvas: HTMLCanvasElement | null = null;
@@ -919,10 +922,19 @@ const AUDIO_RELAY_CEILING_MS = 80;
 const playbackContextOptions = (lowLatency: boolean): AudioContextOptions => ({ sampleRate: 48000, latencyHint: lowLatency ? 0 : 'interactive' });
 /**
  * Whether to ask the browser for its smallest output buffer
- * (`audio_low_latency_hint`): off until the setting is on.
- * @returns True where the setting is on.
+ * (`audio_low_latency_hint`): off until the setting is on, and in the
+ * WebTransport mode, whose menu does not have it.
+ * @returns True where the setting is on and applies.
  */
-const wantsLowLatencyAudio = (): boolean => window['audio_low_latency_hint'] === true;
+const wantsLowLatencyAudio = (): boolean => !webTransportWanted && window['audio_low_latency_hint'] === true;
+
+/**
+ * The sound the player never lets its reserve shrink under, in milliseconds
+ * (lib/audio-buffer.ts): this page's `audio_target_buffer_ms`, its own pick or
+ * the server's value; neither applies in the WebTransport mode.
+ * @returns 0 where it is the packet's own duration.
+ */
+const audioReserveMs = (): number => webTransportWanted ? 0 : audioReserveFor(Number(window['audio_target_buffer_ms'] ?? getFloatParam('audio_target_buffer_ms', 0)));
 /**
  * What the server's marks on 0x09 pieces say of the audio's path, each for
  * AUDIO_PATH_HOLD_MS after the newest piece so marked: 'starved' (flag 0x04, a
@@ -949,8 +961,9 @@ const pageReadsPath = (): AudioPath => {
   if (now - pageStarvedAt < AUDIO_PATH_HOLD_MS) return 'starved';
   return now - pageNarrowedAt < AUDIO_PATH_HOLD_MS ? 'narrowed' : 'wide';
 };
-/** The worklet depth past which the page's relay drops audio: the worklet's own drop-oldest ceiling. */
-const audioRelayCeiling = (): number => (decoderSaysPath === 'starved' || pageReadsPath() === 'starved' ? AUDIO_STARVED_CEILING_MS : AUDIO_RELAY_CEILING_MS);
+/** The worklet depth past which the page's relay drops audio: the worklet's own drop-oldest ceiling, over the reserve the user picked. */
+const audioRelayCeiling = (): number => (decoderSaysPath === 'starved' || pageReadsPath() === 'starved'
+  ? AUDIO_STARVED_CEILING_MS : AUDIO_RELAY_CEILING_MS + audioReserveMs());
 /**
  * The URL an AudioWorklet loads `code` from. A data: URL: WebKit's worklet
  * thread asks the main thread for a Blob URL's origin and waits, while its
@@ -2334,9 +2347,9 @@ function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEn
     else if (setting.allowed !== undefined) {
       const isNumericEnum = !Number.isNaN(Number.parseFloat(setting.allowed[0]));
       const clientValueStr = isNumericEnum
-        ? getIntParam(storeKey, Number.parseInt(String(setting.value), 10))!.toString()
+        ? Number.parseFloat(getStringParam(storeKey, String(setting.value))).toString()
         : getStringParam(storeKey, setting.value);
-      const applyRuntime = (val: unknown): void => { window[key] = isNumericEnum ? Number.parseInt(String(val), 10) : val; };
+      const applyRuntime = (val: unknown): void => { window[key] = isNumericEnum ? Number.parseFloat(String(val)) : val; };
       if (wasUnset) {
         applyRuntime(setting.value);
       } else if (!(typeof clientValueStr === 'string' && setting.allowed.includes(clientValueStr))) {
@@ -2346,8 +2359,7 @@ function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEn
         changes[key] = setting.value;
       } else {
         applyRuntime(clientValueStr);
-        if (isNumericEnum) setIntParam(storeKey, Number.parseInt(String(clientValueStr), 10));
-        else setStringParam(storeKey, clientValueStr);
+        setStringParam(storeKey, clientValueStr);
       }
     }
     else if (typeof setting.value === 'boolean') {
@@ -2389,6 +2401,7 @@ video_paintover_crf = getIntParam('video_paintover_crf', video_paintover_crf);
 video_paintover_burst_frames = getIntParam('video_paintover_burst_frames', video_paintover_burst_frames);
 use_paint_over_quality = getBoolParam('use_paint_over_quality', use_paint_over_quality);
 audio_bitrate = getIntParam('audio_bitrate', audio_bitrate);
+window['audio_low_latency_hint'] = getBoolParam('audio_low_latency_hint', false);
 debug = getBoolParam('debug', debug);
 currentEncoderMode = getStringParam('encoder', 'h264enc');
 webcamEncoderPreference = getStringParam('webcam_encoder', 'auto');
@@ -4639,6 +4652,8 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
         ['encoder', (): string => getStringParam('encoder', 'h264enc')],
         ['manual_resolution', (): boolean => getBoolParam('manual_resolution', false)],
         ['audio_bitrate', (): number | null => getIntParam('audio_bitrate', 320000)],
+        ['audio_codec', (): string => getStringParam('audio_codec', 'opus')],
+        ['audio_frame_duration_ms', (): string => getStringParam('audio_frame_duration_ms', '10')],
         ['video_fullcolor', (): boolean => getBoolParam('video_fullcolor', false)],
         ['video_10bit', (): boolean => getBoolParam('video_10bit', false)],
         ['video_streaming_mode', (): boolean => getBoolParam('video_streaming_mode', false)],
@@ -7011,6 +7026,11 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
  * @param [derived] The names no user picked, which leave a display shared with its owner as it is.
  */
 function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: boolean, send: boolean = true, derived: readonly string[] = []): void {
+  if (!fromServer && settings.audio_target_buffer_ms !== undefined) {
+    // The packets the size runs with are the display's: a pick of theirs like any other.
+    const packet = audioPacketFor(lastServerSettings, Number(settings.audio_target_buffer_ms));
+    if (packet !== null) settings = { ...settings, audio_frame_duration_ms: packet };
+  }
   const storeInt = fromServer ? (): void => {} : setIntParam;
   const storeBool = fromServer ? (): void => {} : setBoolParam;
   const storeString = fromServer ? (): void => {} : setStringParam;
@@ -7225,6 +7245,23 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
   if (settings.audio_bitrate !== undefined) {
     audio_bitrate = Number.parseInt(String(settings.audio_bitrate), 10);
     storeInt('audio_bitrate', audio_bitrate);
+    settingsChanged = true;
+  }
+  // The page's own, both: the server is not told, and other viewers of the display keep theirs.
+  if (settings.audio_target_buffer_ms !== undefined) {
+    window['audio_target_buffer_ms'] = Number(settings.audio_target_buffer_ms);
+    storeString('audio_target_buffer_ms', String(settings.audio_target_buffer_ms));
+    if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ reserveMs: audioReserveMs() });
+  }
+  if (settings.audio_low_latency_hint !== undefined) {
+    window['audio_low_latency_hint'] = !!settings.audio_low_latency_hint;
+    storeBool('audio_low_latency_hint', !!settings.audio_low_latency_hint);
+    refitAudio();
+  }
+  // The server codes and packs the audio; the player takes either from the packets themselves.
+  for (const key of ['audio_codec', 'audio_frame_duration_ms']) {
+    if (settings[key] === undefined) continue;
+    storeString(key, String(settings[key]));
     settingsChanged = true;
   }
   if (settings.force_aligned_resolution !== undefined) {
@@ -8662,6 +8699,8 @@ class WorkerWebSocket {
                 super();
                 const given = (options && options.processorOptions) || {};
                 this.channels = given.channels || 2;
+                // What the user has the reserve never shrink under, in samples.
+                this.pickedReserve = Math.round(sampleRate * (given.reserveMs || 0) / 1000);
                 this.audioBufferQueue = [];
                 this.currentAudioData = null;
                 this.currentDataOffset = 0;
@@ -8769,6 +8808,7 @@ class WorkerWebSocket {
                 const receive = (data) => {
                     if (!data) return;
                     if (data.path !== undefined) this._path(data.path);
+                    if (data.reserveMs !== undefined) this._pickReserve(data.reserveMs);
                     if (data.audioData) {
                         this.enqueue(data.audioData, !!data.quiet);
                     } else if (data.quiet) {
@@ -8781,7 +8821,7 @@ class WorkerWebSocket {
                 this.port.onmessage = (event) => {
                     if (event.data.type === 'end') {
                         this.ended = true;
-                    } else if (event.data.audioData || event.data.quiet || event.data.path !== undefined) {
+                    } else if (event.data.audioData || event.data.quiet || event.data.path !== undefined || event.data.reserveMs !== undefined) {
                         receive(event.data);
                     } else if (event.data.type === 'pcmPort' && event.data.port) {
                         // The decoder worker's own line in: decoded packets then
@@ -9020,20 +9060,45 @@ class WorkerWebSocket {
 
             /**
              * Sizes the reserve for packets of \`frames\` samples per channel, starting it
-             * over: at one packet, or 10 ms where that is less. It never shrinks under
-             * that, and may deepen to 50 ms, or while the path starves the audio to within
-             * 20 ms of ${AUDIO_STARVED_CEILING_MS} ms; 20 ms over that and the packet
-             * arriving, the oldest samples are cut.
+             * over: at one packet, or 10 ms where that is less, and never under what the
+             * user picked. It never shrinks under that, and may deepen to 50 ms over the
+             * pick, or while the path starves the audio to within 20 ms of
+             * ${AUDIO_STARVED_CEILING_MS} ms; 20 ms over that and the packet arriving, the
+             * oldest samples are cut.
              * @param {number} frames Samples per channel in one packet.
              */
             _learnFrame(frames) {
                 if (!(frames > 0) || frames === this.frameSamples) return;
                 this.frameSamples = frames;
                 this.HEADROOM = Math.round(sampleRate * 0.02);
-                this.RESERVE_MIN = Math.min(frames, Math.round(sampleRate * 0.01));
-                this.RESERVE_MAX = Math.max(Math.round(sampleRate * 0.05), frames);
+                this.RESERVE_MIN = Math.max(Math.min(frames, Math.round(sampleRate * 0.01)), this.pickedReserve);
+                this.RESERVE_MAX = this.pickedReserve + Math.max(Math.round(sampleRate * 0.05), frames);
                 this.RESERVE_STARVED = Math.round(sampleRate * (${AUDIO_STARVED_CEILING_MS} - 20) / 1000);
                 this.reserve = this.RESERVE_MIN;
+            }
+
+            /**
+             * Takes a new pick while the sound plays. A deeper reserve is filled
+             * by pausing once for what it lacks; what a smaller one leaves over
+             * goes with the next trim.
+             * @param {number} ms The least reserve, or 0 for one packet.
+             */
+            _pickReserve(ms) {
+                const picked = Math.round(sampleRate * ms / 1000);
+                if (picked === this.pickedReserve) return;
+                this.pickedReserve = picked;
+                const frames = this.frameSamples, was = this.reserve;
+                this.frameSamples = 0;
+                this._learnFrame(frames);
+                this.reserveBeforeNarrowed = this.reserve;
+                if (this.reserve > was && !this.priming) {
+                    this.priming = true;
+                    this.fadeOut = this.FADE;
+                }
+                this._restartTrim();
+                this.suspect = 0;
+                this.cleanCount = 0;
+                this.cleanMargin = Infinity;
             }
 
             /** How deep the reserve may go: further while the path starves the audio. */
@@ -9087,7 +9152,7 @@ class WorkerWebSocket {
       audioWorkletNode = new AudioWorkletNode(audioContext, 'audio-frame-processor', {
         numberOfOutputs: 1,
         outputChannelCount: [workletChannels],
-        processorOptions: { channels: workletChannels }
+        processorOptions: { channels: workletChannels, reserveMs: audioReserveMs() }
       });
       audioWorkletProcessorPort = audioWorkletNode.port;
       wireDecoderToWorklet();
@@ -9132,6 +9197,10 @@ class WorkerWebSocket {
     // The server's settings came while the pipeline was being built.
     if (audioContext && !playbackFitsSettings()) return initializeAudio();
   }
+
+  refitAudio = (): void => {
+    if (audioContext && !playbackFitsSettings()) void initializeAudio();
+  };
 
   /** Reinitializes the audio decoder in its worker, building the whole pipeline first if it is missing. */
   async function initializeDecoderAudio(): Promise<void> {
@@ -9241,6 +9310,8 @@ class WorkerWebSocket {
     const wanted = mode === 'webtransport';
     if (wanted === webTransportWanted) { tellTransport(); return; }
     webTransportWanted = wanted;
+    refitAudio();
+    if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ reserveMs: audioReserveMs() });
     webTransportFailed = 0;
     webTransportOutcome = null;
     dropBeside();
@@ -9633,7 +9704,7 @@ class WorkerWebSocket {
 
       const knownSettings = [
         'video_crf', 'encoder', 'manual_resolution',
-        'audio_bitrate', 'video_fullcolor', 'video_10bit', 'video_streaming_mode',
+        'audio_bitrate', 'audio_codec', 'audio_frame_duration_ms', 'video_fullcolor', 'video_10bit', 'video_streaming_mode',
         'jpeg_quality', 'paint_over_jpeg_quality', 'use_cpu', 'cpu_encode_threading', 'video_paintover_crf',
         'video_paintover_burst_frames', 'use_paint_over_quality', 'video_lossless_still',
         'enable_binary_clipboard', 'rate_control_mode', 'video_bitrate',
@@ -10485,8 +10556,8 @@ class WorkerWebSocket {
               }
               followMachineTrouble(machineTroubleOf(obj.settings));
               const changes = sanitizeAndStoreSettings(obj.settings);
-              // Rebuilds the playback pipeline where it was built for the other latency.
-              if (audioContext && !playbackFitsSettings()) void initializeAudio();
+              refitAudio();
+              if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ reserveMs: audioReserveMs() });
               if (typeof window['encoder'] === 'string' && window['encoder'] !== currentEncoderMode) {
                   const newEnc = window['encoder'];
                   console.log(`Server settings switch encoder ${currentEncoderMode} -> ${newEnc}.`);

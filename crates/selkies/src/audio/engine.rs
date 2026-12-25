@@ -255,9 +255,14 @@ impl PtsClock {
     }
 }
 
+/// The packet duration `audio_frame_duration_ms` spells, or `None` for no duration.
+fn parse_frame_ms(text: &str) -> Option<f64> {
+    text.trim().parse().ok().filter(|ms: &f64| *ms > 0.0)
+}
+
 /// Which clients take more than plain Opus, and what the gate resolves to.
 struct CodingGate {
-    /// The server is set to send raw PCM (`audio_codec`).
+    /// Raw PCM is asked for (`audio_codec`, or a page's pick of it).
     pcm: bool,
     /// The server allows redundancy, at `distance`.
     red: bool,
@@ -345,8 +350,10 @@ struct Shared {
     epoch: AtomicU64,
     clock: Mutex<PtsClock>,
     bitrate: AtomicI32,
-    /// The coding the running capture was started with.
-    active: Mutex<Coding>,
+    /// The duration of one packet in milliseconds, as the next start frames the audio.
+    frame_ms: Mutex<f64>,
+    /// The coding and the packet duration the running capture was started with.
+    active: Mutex<(Coding, f64)>,
     health: Mutex<HealthMonitor>,
     /// The live capture, for the controls that apply without the audio lock.
     capture: Mutex<Option<Arc<AudioCapture>>>,
@@ -439,8 +446,8 @@ impl AudioGuard<'_> {
         self.engine.stop_locked(&mut self.pipeline).await
     }
 
-    /// Recompute the RED gate and, if it flipped while capturing, restart so the new distance
-    /// takes effect.
+    /// Recompute the coding and, if it or the packet duration differs from what the capture
+    /// runs with, restart it so they take effect.
     pub async fn regate(&mut self) {
         self.engine.regate_locked(&mut self.pipeline).await
     }
@@ -468,6 +475,11 @@ impl AudioEngine {
             clients: HashMap::new(),
         };
         let device_name = s.audio_device_name().to_string();
+        let packet = match framing {
+            Framing::Headered => s.audio_packet_ms(),
+            Framing::Raw => s.audio_frame_duration_ms().to_string(),
+        };
+        let frame_ms = parse_frame_ms(&packet).unwrap_or(20.0);
         drop(s);
         let (tx, _) = broadcast::channel(depth);
         Arc::new(AudioEngine {
@@ -482,7 +494,8 @@ impl AudioEngine {
                 epoch: AtomicU64::new(0),
                 clock: Mutex::new(PtsClock::new()),
                 bitrate: AtomicI32::new(bitrate),
-                active: Mutex::new(Coding::default()),
+                frame_ms: Mutex::new(frame_ms),
+                active: Mutex::new((Coding::default(), frame_ms)),
                 health: Mutex::new(HealthMonitor::new(RESTART_FLOOR)),
                 capture: Mutex::new(None),
             }),
@@ -539,7 +552,7 @@ impl AudioEngine {
     /// The RED distance the running capture frames with (0 when stopped or `Raw`).
     pub fn active_red_distance(&self) -> i32 {
         if self.is_capturing() {
-            self.shared.active.lock().red
+            self.shared.active.lock().0.red
         } else {
             0
         }
@@ -555,6 +568,31 @@ impl AudioEngine {
             capture.update_audio_bitrate(bps);
             info!(target: "audio", "Applied audio bitrate live: {bps} bps");
         }
+    }
+
+    /// Set how the audio is coded (`audio_codec`) and how long its packets are
+    /// (`audio_frame_duration_ms`), each where given. Both are taken before this returns; a
+    /// capture running or starting is then restarted once where either changes what it sends,
+    /// with a gap about as long as the capture takes to open, in the task handed back: a sound
+    /// server slow to answer holds up the audio alone.
+    pub fn set_format(
+        self: &Arc<Self>,
+        codec: Option<&str>,
+        frame_ms: Option<&str>,
+    ) -> JoinHandle<()> {
+        if let Some(codec) = codec {
+            self.gate.lock().pcm = codec == "pcm";
+        }
+        if let Some(ms) = frame_ms.and_then(parse_frame_ms) {
+            *self.shared.frame_ms.lock() = ms;
+        }
+        self.regate_later()
+    }
+
+    /// Re-gate off the caller's path, once whatever holds the audio lock is done.
+    fn regate_later(self: &Arc<Self>) -> JoinHandle<()> {
+        let engine = self.clone();
+        tokio::spawn(async move { engine.lock().await.regate().await })
     }
 
     /// Have a surround capture also encode its stereo fold, live, for the peers whose engine
@@ -630,12 +668,6 @@ impl AudioEngine {
         }
     }
 
-    /// Re-gate off the caller's path, once whatever holds the audio lock is done.
-    fn regate_later(self: &Arc<Self>) -> JoinHandle<()> {
-        let engine = self.clone();
-        tokio::spawn(async move { engine.lock().await.regate().await })
-    }
-
     /// A page said what it takes beside plain Opus. One that says so only after [`RED_SETTLE`]
     /// had the stream fall back for it, so the running capture is re-gated.
     pub fn client_decodes(self: &Arc<Self>, id: ClientId, decodes: AudioDecodes) {
@@ -698,13 +730,12 @@ impl AudioEngine {
         }
     }
 
-    /// The configured Opus frame duration in milliseconds (`audio_frame_duration_ms`).
-    fn frame_ms() -> f64 {
-        let text = settings().audio_frame_duration_ms().trim().to_string();
-        text.parse()
-            .ok()
-            .filter(|ms: &f64| *ms > 0.0)
-            .unwrap_or(20.0)
+    /// The coding a start would frame with now.
+    fn wanted_coding(&self) -> Coding {
+        match self.framing {
+            Framing::Headered => self.gate.lock().compute(),
+            Framing::Raw => Coding::default(),
+        }
     }
 
     async fn start_locked(self: &Arc<Self>, p: &mut Pipeline) -> bool {
@@ -728,26 +759,18 @@ impl AudioEngine {
             .unwrap_or_else(|| self.device_name.clone());
         control.close().await;
 
-        let frame_ms = Self::frame_ms();
+        let frame_ms = *self.shared.frame_ms.lock();
         let debug_logging = settings().debug().on;
         let mut capture_settings =
             opus_capture_settings(Some(&device), self.channels, self.bitrate(), frame_ms);
         capture_settings.debug_logging = debug_logging;
-        let coding = match self.framing {
-            Framing::Headered => {
-                capture_settings.omit_audio_header = false;
-                self.gate.lock().compute()
-            }
-            Framing::Raw => {
-                capture_settings.omit_audio_header = true;
-                Coding::default()
-            }
-        };
+        capture_settings.omit_audio_header = self.framing == Framing::Raw;
+        let coding = self.wanted_coding();
         capture_settings.red_distance = coding.red;
         capture_settings.pcm = coding.pcm;
-        *self.shared.active.lock() = coding;
+        *self.shared.active.lock() = (coding, frame_ms);
         info!(target: "audio",
-            "Starting pcmflux audio pipeline: device '{}', {} ch, {}.",
+            "Starting pcmflux audio pipeline: device '{}', {} ch, {}, {frame_ms} ms packets.",
             capture_settings.device_name.as_deref().unwrap_or("default"),
             capture_settings.channels, coding.describe(capture_settings.opus_bitrate));
 
@@ -834,16 +857,13 @@ impl AudioEngine {
     }
 
     async fn regate_locked(self: &Arc<Self>, p: &mut Pipeline) {
-        if self.framing != Framing::Headered {
-            return;
-        }
-        let desired = self.gate.lock().compute();
-        let active = *self.shared.active.lock();
-        if desired == active || !self.is_capturing() {
+        let (coding, frame_ms) = (self.wanted_coding(), *self.shared.frame_ms.lock());
+        let (active, active_ms) = *self.shared.active.lock();
+        if (coding, frame_ms) == (active, active_ms) || !self.is_capturing() {
             return;
         }
         let bps = self.bitrate();
-        info!(target: "audio", "Audio coding changed ({} -> {}); restarting audio pipeline.", active.describe(bps), desired.describe(bps));
+        info!(target: "audio", "Audio coding changed ({}, {active_ms} ms packets -> {}, {frame_ms} ms packets); restarting audio pipeline.", active.describe(bps), coding.describe(bps));
         self.stop_locked(p).await;
         self.start_locked(p).await;
     }
@@ -1147,7 +1167,8 @@ mod tests {
             epoch: AtomicU64::new(0),
             clock: Mutex::new(PtsClock::new()),
             bitrate: AtomicI32::new(128000),
-            active: Mutex::new(Coding::default()),
+            frame_ms: Mutex::new(10.0),
+            active: Mutex::new((Coding::default(), 10.0)),
             health: Mutex::new(HealthMonitor::new(RESTART_FLOOR)),
             capture: Mutex::new(None),
         };
@@ -1249,6 +1270,62 @@ mod tests {
         assert!(!engine.is_capturing());
         assert!(engine.stop().await, "stop is idempotent");
         drop(rx);
+    }
+
+    #[tokio::test]
+    async fn a_picked_format_restarts_a_running_capture_once() {
+        install_test_settings();
+        assert!(
+            sound_server_present(),
+            "a sound server is required: set PULSE_SERVER"
+        );
+        let engine = AudioEngine::new(Framing::Headered);
+        engine.client_joined(1);
+        engine.client_decodes(
+            1,
+            AudioDecodes {
+                red: true,
+                pcm: true,
+            },
+        );
+        let runs = || engine.shared.epoch.load(Ordering::Acquire);
+        engine.set_format(None, Some("5")).await.unwrap();
+        assert_eq!(runs(), 0, "a format picked while stopped starts nothing");
+        assert!(engine.start().await);
+        assert_eq!(
+            *engine.shared.active.lock(),
+            (Coding { pcm: false, red: 2 }, 5.0)
+        );
+        engine.set_format(Some("pcm"), Some("2.5")).await.unwrap();
+        assert_eq!(
+            *engine.shared.active.lock(),
+            (Coding { pcm: true, red: 0 }, 2.5)
+        );
+        assert_eq!(runs(), 2, "both at once restart the capture once");
+        engine.set_format(Some("pcm"), Some("2.5")).await.unwrap();
+        engine.set_format(None, Some("none")).await.unwrap();
+        assert_eq!(
+            runs(),
+            2,
+            "what it runs with, or no duration, restarts nothing"
+        );
+        assert!(engine.is_capturing());
+        engine.stop().await;
+    }
+
+    /// A pick made while a start or a stop holds the audio lock is taken without waiting for it.
+    #[tokio::test]
+    async fn a_picked_format_never_waits_for_the_sound_server() {
+        install_test_settings();
+        let engine = AudioEngine::new(Framing::Headered);
+        let held = engine.lock().await;
+        let restart = engine.set_format(Some("pcm"), Some("5"));
+        assert!(engine.gate.lock().pcm);
+        assert_eq!(*engine.shared.frame_ms.lock(), 5.0);
+        tokio::task::yield_now().await;
+        assert!(!restart.is_finished(), "the restart waits for the lock");
+        drop(held);
+        restart.await.unwrap();
     }
 
     #[tokio::test]

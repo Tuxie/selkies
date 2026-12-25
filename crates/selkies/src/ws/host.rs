@@ -357,6 +357,15 @@ pub trait Audio: Send + Sync {
     fn is_capturing(&self) -> bool;
     /// Retarget the Opus bitrate, live on a running capture and kept for the next start.
     fn set_bitrate(&self, bps: i32);
+    /// Change how the audio is coded (`audio_codec`) and how long its packets are
+    /// (`audio_frame_duration_ms`), each where given. A running capture they change restarts off
+    /// the caller's path.
+    fn set_format(&self, codec: Option<&str>, frame_ms: Option<&str>);
+    /// The packet duration of a host that sends Opus of that one alone, as `audio_frame_duration_ms`
+    /// spells it: pages are offered no other and no other codec. `None` where `set_format` applies.
+    fn fixed_packet_ms(&self) -> Option<String> {
+        None
+    }
     /// The RED depth the running capture frames with (0 when stopped).
     fn red_distance(&self) -> usize;
     /// Every encoded frame from now on, pcmflux's native header included.
