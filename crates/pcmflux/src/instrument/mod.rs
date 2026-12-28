@@ -10,13 +10,17 @@
 //! The microphone is made for speech. It is coded, sent in packets of 20 ms, and played through a
 //! PulseAudio stream and a virtual source that JACK programs do not connect to by themselves. A
 //! musician who hears themselves through the session needs the way to be short instead, so here a
-//! packet (`packet.rs`) is one block of the client's sound card, written into a buffer with a
-//! small reserve (`ring.rs`) that the graph's own thread reads as it needs the sound
-//! (`pipewire.rs`). There is no coder, no thread, and no stream to another server between them.
+//! packet (`packet.rs`) is one block of the client's sound card, written into a buffer (`ring.rs`)
+//! that the graph's own thread reads as it needs the sound (`pipewire.rs`). It holds back as little
+//! as the packets' lateness allows (`arrivals.rs`), and follows the client's clock. There is no
+//! coder, no thread, and no stream to another server between them.
 
+mod arrivals;
 mod packet;
 mod pipewire;
 mod ring;
+
+use std::time::Instant;
 
 use packet::Packet;
 
@@ -101,7 +105,7 @@ impl InstrumentSource {
     /// Hand a packet to the graph; it returns at once. One of another format is dropped.
     pub fn write(&mut self, packet: &InstrumentPacket<'_>) {
         if packet.format() == self.format {
-            self.writer.push(&packet.0);
+            self.writer.push(&packet.0, Instant::now());
         }
     }
 }

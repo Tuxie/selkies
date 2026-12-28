@@ -151,7 +151,8 @@
   `crates/pcmflux/src/instrument`): the `0x0A` frame of the WebSocket, for whoever may feed the microphone, is raw
   sound (1 to 32 channels, 8 to 192 kHz, at most 2048 frames a packet, checked before anything is kept of it) for one
   PipeWire source of the session, which records nothing and sends nothing back. A packet names nothing, a session has
-  one such source however many connections play, and its buffer is a fixed quarter to half of a second.
+  one such source however many connections play, and its buffer is a fixed quarter to half of a second, of which no more
+  than 21 ms are held back, however late a client has its packets come.
 - Under `--wm` (`crates/selkies-wm`, installed in the compositor through `crates/pixelflux/src/wm.rs`): the
   openbox-format `rc.xml` and `menu.xml` the session user's configuration directory or `/etc/xdg` carries are
   parsed (`selkies-wm/src/config`), as is the user's key bind override file the desktop shell's shortcut editor

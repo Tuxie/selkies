@@ -210,9 +210,10 @@ unsafe extern "C" fn state_changed(
     }
 }
 
-/// Hand the graph as much sound as it asks for. The rate is set every time, since PipeWire may
-/// exchange what it is kept in, and with it the converter always takes the same, delayed way. It is
-/// a ratio of output to input: above 1.0 the graph reads the sound more slowly.
+/// Hand the graph as much sound as it asks for, and set how fast it is to read on. The rate is set
+/// every time, since PipeWire may exchange what it is kept in, and with it the converter always
+/// takes the same, delayed way. It is a ratio of output to input, which is what the buffer gives:
+/// above 1.0 the graph reads the sound more slowly.
 ///
 /// # Safety
 /// `data` is the node's [`Shared`], which outlives the stream. PipeWire runs one cycle of a stream
@@ -227,7 +228,6 @@ unsafe extern "C" fn process(data: *mut c_void) {
         if stream.is_null() {
             return;
         }
-        (shared.functions.pw_stream_set_rate)(stream, 1.0);
         let buffer = (shared.functions.pw_stream_dequeue_buffer)(stream);
         if buffer.is_null() {
             return;
@@ -240,7 +240,9 @@ unsafe extern "C" fn process(data: *mut c_void) {
             let wanted = usize::try_from((*buffer).requested).unwrap_or(0);
             let frames = if wanted == 0 { room } else { wanted.min(room) };
             let samples = frames * shared.channels;
-            (*shared.reader.get()).fill(std::slice::from_raw_parts_mut(data.data.cast(), samples));
+            let out = std::slice::from_raw_parts_mut(data.data.cast(), samples);
+            let rate = (*shared.reader.get()).fill(out, Instant::now());
+            (shared.functions.pw_stream_set_rate)(stream, rate);
             *data.chunk = Chunk {
                 offset: 0,
                 size: (frames * stride) as u32,
