@@ -18,7 +18,7 @@ where a name belongs to something upstream, such as a Wayland `Cancelled` event 
 
 Empirical testing is possible for everything here, including implementation, auditing, validation, and verification,
 and every change is validated before it is reported. This crate is a Rust library (`rlib` and
-`cdylib`) whose public API (`AudioCapture`, `AudioPlayback`, the settings, `AudioFrame`, `AudioSink`, `Error`,
+`cdylib`) whose public API (`AudioCapture`, `AudioPlayback`, `InstrumentSource`, the settings, `AudioFrame`, `AudioSink`, `Error`,
 `State`, `stop_all`) is everything in `src/lib.rs`; its `python` feature adds `src/python.rs`, the `pcmflux`
 extension module as thin wrappers over that API, and nothing in `lib.rs` names PyO3. Both configurations are tested on
 every change: `cargo test --lib` and `cargo clippy --all-targets -- -D warnings` without features (no interpreter is
