@@ -96,7 +96,8 @@
   server speaks only to a pipe that its own user, SYSTEM, or the Administrators own, which learns who calls and
   cannot act as the caller. Native media entry
   points include browser webcam bitstreams and H.264 SPS input in `crates/pixelflux/src/{webcam,encoders/sps.rs}`,
-  microphone Opus and RED in `crates/pcmflux/src/red.rs`, the Computer Use action and recorder requests in
+  microphone Opus and RED in `crates/pcmflux/src/red.rs`, instrument packets in
+  `crates/pcmflux/src/instrument/packet.rs`, the Computer Use action and recorder requests in
   `crates/pixelflux/src/computer_use.rs` (JSON a token holder sends), and untrusted Wayland buffers and local
   recording, webcam, and Ogg sockets, and what a VNC server sends the capture source `crates/pixelflux/src/vnc`
   connects to where `CaptureSettings::vnc_url` names one (`SELKIES_VNC_URL`, its login `SELKIES_VNC_USERNAME` and
@@ -146,6 +147,11 @@
   session was given `/dev/snd/seq`, a port of the host kernel's sequencer, which every account and container given
   that device sees and can read. Nothing the session or another reader of the sequencer sends reaches the client's
   devices.
+- The instrument a client plays (`instrument_enabled`, off by default; `audio/instrument.rs`,
+  `crates/pcmflux/src/instrument`): the `0x0A` frame of the WebSocket, for whoever may feed the microphone, is raw
+  sound (1 to 32 channels, 8 to 192 kHz, at most 2048 frames a packet, checked before anything is kept of it) for one
+  PipeWire source of the session, which records nothing and sends nothing back. A packet names nothing, a session has
+  one such source however many connections play, and its buffer is a fixed quarter to half of a second.
 - Under `--wm` (`crates/selkies-wm`, installed in the compositor through `crates/pixelflux/src/wm.rs`): the
   openbox-format `rc.xml` and `menu.xml` the session user's configuration directory or `/etc/xdg` carries are
   parsed (`selkies-wm/src/config`), as is the user's key bind override file the desktop shell's shortcut editor
@@ -487,8 +493,9 @@ route, verb, or confinement boundary above.
   bitstream, the messages of a client's MIDI devices, and what a VNC server sends (`sps`, `keyframe`, `midi`,
   `vnc`), `crates/selkies/fuzz` the window of an upload on credit (`credit`), the messages a page sends over
   WebTransport (`webtransport_frame`), and what the server sends the secure-desktop helper of Windows
-  (`secure_desktop`), and `crates/pcmflux/fuzz` drives RED, beside the WebRTC targets. QUIC and HTTP/3 are parsed by
-  `quinn-proto` and `web-transport-proto`, not here, so they have no target of their own.
+  (`secure_desktop`), and `crates/pcmflux/fuzz` drives RED and instrument packets (`red`, `instrument`),
+  beside the WebRTC targets. QUIC and HTTP/3 are parsed by `quinn-proto` and `web-transport-proto`, not here, so
+  they have no target of their own.
 - The full server needs a display, PulseAudio and a GPU or software encoder; reproducers that need no display are
   preferred.
 

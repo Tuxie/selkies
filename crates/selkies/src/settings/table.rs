@@ -143,6 +143,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "instrument_enabled",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Take the sound of an instrument or a singer from the client's sound card into the session, uncompressed and with the least delay there can be, beside the microphone and apart from it. It becomes a PipeWire source, \"Selkies Instrument\", with a physical JACK port for each channel, up to 32, each taking about 1.5 Mbit/s at 48 kHz. Needs PipeWire 1.4 or later in the session, and the WebSockets transport. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "midi_enabled",
         kind: Kind::Bool,
         default: "False",
@@ -3352,6 +3366,10 @@ impl Settings {
 
     pub fn webcam_enabled(&self) -> BoolSetting {
         self.bool_setting("webcam_enabled")
+    }
+
+    pub fn instrument_enabled(&self) -> BoolSetting {
+        self.bool_setting("instrument_enabled")
     }
 
     pub fn midi_enabled(&self) -> BoolSetting {

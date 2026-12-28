@@ -340,9 +340,10 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         clipboard: late_clipboard.clone(),
         display: display(screens.clone()),
         captures: captures.clone(),
-        audio: Arc::new(wiring::EngineAudio(crate::audio::AudioEngine::new(
-            crate::audio::Framing::Headered,
-        ))),
+        audio: Arc::new(wiring::EngineAudio(
+            crate::audio::AudioEngine::new(crate::audio::Framing::Headered),
+            crate::audio::Instrument::from_settings(),
+        )),
         webcam: Arc::new(wiring::SharedWebcam),
         stats: Arc::new(wiring::MonitorStats::default()),
         supervisor: transport_supervisor.clone(),

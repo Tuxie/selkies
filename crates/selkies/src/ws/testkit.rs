@@ -20,7 +20,7 @@ use pixelflux::{CaptureSettings, StreamInfo, StreamStats};
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::broadcast;
 
-use crate::audio::{AudioDecodes, AudioPacket, MicWrite};
+use crate::audio::{AudioDecodes, AudioPacket, InstrumentWrite, MicWrite};
 use crate::capture::FrameBatch;
 use crate::display::{Layout, Layouts};
 use crate::settings::Settings;
@@ -484,6 +484,7 @@ pub struct FakeAudio {
     pub formats: Mutex<Vec<(Option<String>, Option<String>)>>,
     pub decodes: Mutex<Vec<(ClientId, AudioDecodes)>>,
     pub left: Mutex<Vec<(ClientId, bool)>>,
+    pub played: Mutex<Vec<(ClientId, Vec<u8>)>>,
     pub tx: broadcast::Sender<AudioPacket>,
 }
 
@@ -496,6 +497,7 @@ impl Default for FakeAudio {
             formats: Mutex::new(Vec::new()),
             decodes: Mutex::new(Vec::new()),
             left: Mutex::new(Vec::new()),
+            played: Mutex::new(Vec::new()),
             tx: broadcast::channel(16).0,
         }
     }
@@ -540,6 +542,10 @@ impl Audio for FakeAudio {
     async fn apply_initial_policy(&self, _d: &str, _v: bool, _o: bool) {}
     fn mic_uplink(&self, _peer: &str) -> Box<dyn MicUplink> {
         Box::new(FakeMic)
+    }
+    fn play(&self, id: ClientId, packet: &[u8]) -> InstrumentWrite {
+        self.played.lock().push((id, packet.to_vec()));
+        InstrumentWrite::Taken
     }
 }
 

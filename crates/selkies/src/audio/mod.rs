@@ -6,7 +6,7 @@
 
 //! The sound-server control plane and the pcmflux data planes both transports share.
 //!
-//! Three parts, each in its own file:
+//! Four parts, each in its own file:
 //!
 //! - [`AudioControl`] (`control.rs`, `pulse.rs`): the few one-shot control operations around
 //!   the pcmflux data planes. Make sure the null sink whose monitor the server captures exists,
@@ -32,6 +32,8 @@
 //!   the virtual microphone through the control plane and playing the client's Opus packets into
 //!   the `input` sink through `pcmflux::AudioPlayback` (`write`, or `write_red` for the RED
 //!   framing of the WebRTC uplink).
+//! - [`Instrument`] (`instrument.rs`): the instrument a client plays, uncoded and straight into a
+//!   PipeWire source of its own (`pcmflux::InstrumentSource`), beside the microphone.
 //!
 //! The capture sink is created with the session's channel count in the speaker positions pcmflux
 //! opens a surround capture with (`SURROUND_SINK_MAPS`), so the sound server has nothing to remix
@@ -40,13 +42,16 @@
 //!
 //! On Windows the engine and the microphone run on pcmflux's WASAPI backend, which opens the
 //! endpoints itself: `control_win.rs` answers for the sound server's control plane that does not
-//! exist there, and `microphone_win.rs` plays into the endpoint the settings name.
+//! exist there, `microphone_win.rs` plays into the endpoint the settings name, and
+//! `instrument_win.rs` refuses the instrument, which only PipeWire carries.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 #[cfg_attr(windows, path = "control_win.rs")]
 mod control;
 mod engine;
+#[cfg_attr(windows, path = "instrument_win.rs")]
+mod instrument;
 #[cfg_attr(windows, path = "microphone_win.rs")]
 mod microphone;
 #[cfg(target_os = "linux")]
@@ -63,6 +68,7 @@ pub use engine::{
     AudioPacket, ClientId, Framing, HEALTH_INTERVAL, HealthCheck, HealthMonitor, PtsClock,
     RED_SETTLE, RESTART_FLOOR, red_step,
 };
+pub use instrument::{Instrument, InstrumentWrite};
 pub use microphone::{MicWrite, MicrophoneUplink, microphone_playback_settings};
 #[cfg(target_os = "linux")]
 pub use pulse::PulseBackend;

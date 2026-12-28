@@ -42,7 +42,8 @@
  * the player hold more audio, and once `0x08` stops it gives back what it
  * deepened by (AUDIO_PATH_HOLD_MS).
  * From the client: `0x02` microphone Opus, `0x06` webcam frames
- * (startWebcamCapture), and `0x05` gzipped large text once the server echoed
+ * (startWebcamCapture), `0x0A` a block of an instrument's sound, which no
+ * page sends yet, and `0x05` gzipped large text once the server echoed
  * `_gz,1`. Text messages are control. `_ping,<n>` is answered `_pong,<n>` at
  * once, which the client advertises as `_ping,1`, as it does the audio it
  * takes beside plain Opus as `_audio,red,pcm`. The client sends `SETTINGS,{json}`,

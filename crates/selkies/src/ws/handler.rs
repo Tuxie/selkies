@@ -67,7 +67,7 @@ use serde_json::{Map, Value as Json, json};
 use tokio::task::JoinHandle;
 use tokio_websockets::Message;
 
-use crate::audio::{AudioDecodes, MicWrite};
+use crate::audio::{AudioDecodes, InstrumentWrite, MicWrite};
 use crate::core::PRIMARY_DISPLAY;
 use crate::http::access::{Access, Routes};
 use crate::http::auth::{Principal, handshake_session_token, query_param};
@@ -85,7 +85,8 @@ use crate::ws::host::MicUplink;
 use crate::ws::link::MAX_UINT16_FRAME_ID;
 use crate::ws::now;
 use crate::ws::protocol::{
-    ClientSettings, OPCODE_GZIP, OPCODE_MIC, OPCODE_WEBCAM, WEBCAM_HEADER_LEN, inflate_gz_bounded,
+    ClientSettings, OPCODE_GZIP, OPCODE_INSTRUMENT, OPCODE_MIC, OPCODE_WEBCAM, WEBCAM_HEADER_LEN,
+    inflate_gz_bounded,
 };
 use crate::ws::server::{
     MAX_RECENT_CLIENTS, RECONNECT_DEBOUNCE_MS, VIEWER_RESUME_MIN_INTERVAL_S, WsService,
@@ -468,6 +469,7 @@ pub(crate) struct Connection {
     mic: Option<Box<dyn MicUplink>>,
     mic_disabled_sent: bool,
     webcam_disabled_sent: bool,
+    instrument_disabled_sent: bool,
     start_audio_task: Option<JoinHandle<()>>,
     initial_audio_task: Option<JoinHandle<()>>,
     registered: bool,
@@ -498,6 +500,7 @@ impl Connection {
             mic: None,
             mic_disabled_sent: false,
             webcam_disabled_sent: false,
+            instrument_disabled_sent: false,
             start_audio_task: None,
             initial_audio_task: None,
             registered: false,
@@ -712,6 +715,7 @@ impl Connection {
             },
             OPCODE_MIC => self.handle_mic(&data[1..]).await,
             OPCODE_WEBCAM => self.handle_webcam(data).await,
+            OPCODE_INSTRUMENT => self.handle_instrument(&data[1..]),
             _ => {}
         }
         Flow::Continue(())
@@ -736,6 +740,19 @@ impl Connection {
             self.mic_disabled_sent = true;
             info!(target: "ws", "Microphone is disabled/errored. Sending MICROPHONE_DISABLED to client.");
             self.client.reply(Frame::text("MICROPHONE_DISABLED"));
+        }
+    }
+
+    /// `0x0A`: one block of the instrument the client plays, for whoever may speak into the
+    /// microphone.
+    fn handle_instrument(&mut self, packet: &[u8]) {
+        let sender = self.service.input_sender(&self.client);
+        let taken = may_feed_microphone(&sender, settings().enable_collab().on)
+            && self.service.deps.audio.play(self.client.id, packet) == InstrumentWrite::Taken;
+        if !taken && !self.instrument_disabled_sent {
+            self.instrument_disabled_sent = true;
+            info!(target: "ws", "No instrument input for client {}.", self.client.remote);
+            self.client.reply(Frame::text("INSTRUMENT_DISABLED"));
         }
     }
 
@@ -1831,6 +1848,7 @@ impl Connection {
         if let Some(mut mic) = self.mic.take() {
             mic.close().await;
         }
+        service.deps.audio.stop_playing(self.client.id);
         // A display still owned by a socket that left waits out its grace, which ends all of this
         // where nobody comes back, whichever page went last.
         let nobody = {
