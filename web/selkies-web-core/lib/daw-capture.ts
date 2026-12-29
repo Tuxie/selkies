@@ -52,6 +52,8 @@ const DEFAULT_PACKET = 128;
 const MAX_CHANNELS = 32;
 /** Why there is no capture where the session has no DAW input. */
 const ABSENT = 'the session has no DAW input';
+/** Why there is none where the device picked is not connected. */
+const MISSING = 'the chosen device is not connected';
 /** What the browser may need before it lets a context run. */
 const GESTURES = ['pointerdown', 'keydown'];
 
@@ -260,7 +262,8 @@ export function createDawInput(io: DawInputIO): DawInput {
     } catch (err) {
       if (hold !== mine) return;
       if (isCaptureRefusal(err)) io.store(DAW_INPUT_ENABLED_SPEC.storageKey, false);
-      giveUp(errorMessage(err), asked);
+      // Only the device is insisted on, and the browser's own error need not have a message.
+      giveUp(hasFields(err, { name: 'string' }) && err.name === 'OverconstrainedError' ? MISSING : errorMessage(err), asked);
     }
   }
 

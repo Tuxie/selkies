@@ -104,7 +104,7 @@ const settings = (value: boolean, locked = false, buffer = '128'): Record<string
     daw_input_enabled: { value, locked },
     daw_input_buffer: { value: buffer, allowed: ['64', '128', '256'] },
 });
-const refuse = (name: string) => (): Promise<void> => Promise.reject(new DOMException('no', name));
+const refuse = (name: string, message = 'no') => (): Promise<void> => Promise.reject(new DOMException(message, name));
 
 let daw = page();
 daw.resolve(settings(false));
@@ -142,10 +142,11 @@ check('a device that goes turns the setting off, and it is no pick of the user\'
 daw.resolve(settings(true));
 await settle();
 check('which stays so until the user turns it on', !captures());
-answer = refuse('OverconstrainedError');
+// Chrome's has no message.
+answer = refuse('OverconstrainedError', '');
 daw.pick('setDawInput', true);
 await settle();
-check('a device that is not there is said, and no other taken', !captures() && reasons.length === 1 && stored.get('daw_input_enabled') === 'true', reasons);
+check('a device that is not there is said, and no other taken', !captures() && reasons.length === 1 && reasons[0].includes('not connected') && stored.get('daw_input_enabled') === 'true', reasons);
 answer = refuse('NotAllowedError');
 daw.pick('setDawInput', true);
 await settle();
