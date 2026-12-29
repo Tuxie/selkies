@@ -41,6 +41,7 @@ import { displayLabel, canPlayEncoder, decoderSupportReady, canDecodeFullColor, 
     codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, isMacDesktop, webTransportBar } from "../../../selkies-web-core/lib/util.ts";
 import { switchStreamMode } from "../../../selkies-web-core/lib/mode-switch.ts";
 import { BITRATE_STOPS, CRF_STOPS, FRAMERATE_STOPS, framerateStopIndex, stopIndex, stopsWithin, withDisplayStop } from "../../../selkies-web-core/lib/slider-stops.ts";
+import { DAW_INPUT_DEVICE_KEY, DAW_INPUT_PACKET_KEY, dawInputPacket, dawInputPacketSelectable, isDawCapture, type DawCapture } from "../../../selkies-web-core/lib/daw-capture.ts";
 import { audioBuffer, audioPacketFor } from "../../../selkies-web-core/lib/audio-buffer.ts";
 import { FRAMERATE_DISPLAY, followsDisplay, framerateLabel, matchDisplay } from "../../../selkies-web-core/lib/display-refresh.ts";
 import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettingPinned, HIDPI_SPEC, RATE_CONTROL_SPEC,
@@ -48,9 +49,9 @@ import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettin
     USE_PAINT_OVER_QUALITY_SPEC, VIDEO_LOSSLESS_STILL_SPEC, AUDIO_LOW_LATENCY_HINT_SPEC, USE_CPU_SPEC, FORCE_ALIGNED_RESOLUTION_SPEC, softwareChoiceAvailable,
     streamsFullColor, tenBitStream, CPU_ENCODE_THREADING_SPEC, cpuEncodeThreadingApplies, cbrForcesTurbo,
     MEDIA_ARTWORK_SPEC, MEDIA_KEYS_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC,
-    KEYBOARD_KEYS_ONLY_SPEC, IME_PREEDIT_SPEC, IME_PREEDIT_MODES, MAC_OPTION_AS_ALT_SPEC,
+    DAW_INPUT_BUFFER_SPEC, KEYBOARD_KEYS_ONLY_SPEC, IME_PREEDIT_SPEC, IME_PREEDIT_MODES, MAC_OPTION_AS_ALT_SPEC,
     type SettingSpec } from "../../../selkies-web-core/lib/conditional-settings.ts";
-import { getPrefixedKey, computeRenderableSettings, getLastServerSettings,
+import { getPrefixedKey, computeRenderableSettings, isSettingRenderable, getLastServerSettings,
     getLastEffectiveCursorState, getLastAudioRaw, getLastAudioDevices, isSecondaryDisplay, onCoreMessage, serverSettingsOf, storeItem, type ServerSetting, type ServerSettings } from "@/utils";
 import { t } from "@/i18n";
 import { storedChoice } from "../../../selkies-web-core/lib/held-settings.ts";
@@ -332,6 +333,7 @@ export function useStreamSettings() {
         encoderBackends: isEncoderBackends(serverSettings?.encoder_backends?.value) ? serverSettings.encoder_backends.value : undefined,
         allowedRateControl: serverSettings?.rate_control_mode?.allowed || rateControlOptions,
         allowedImePreedit: serverSettings?.ime_preedit?.allowed,
+        allowedDawInputBuffer: serverSettings?.daw_input_buffer?.allowed,
         macDesktop: isMacDesktop(),
     };
     /**
@@ -499,6 +501,12 @@ export function useStreamSettings() {
     const [effectiveCursor, setEffectiveCursor] = useState<boolean | null>(getLastEffectiveCursorState);
     const [forceAlignedResolution, setForceAlignedResolution] = useConditionalSetting(FORCE_ALIGNED_RESOLUTION_SPEC, serverSettings, conditionalCtx, resolveBoolean);
 
+    const [dawInputBuffer, setDawInputBuffer] = useConditionalSetting(DAW_INPUT_BUFFER_SPEC, serverSettings, conditionalCtx, resolveString);
+    const [dawInputDevice, setDawInputDevice] = useState(() => readStored(DAW_INPUT_DEVICE_KEY) ?? '');
+    const [dawInputPacketSize, setDawInputPacketSize] = useState(() => dawInputPacket(readStored(DAW_INPUT_PACKET_KEY)));
+    /** What the core captures for the DAW input, null while it is off. */
+    const [dawCapture, setDawCapture] = useState<DawCapture | null>(null);
+
     const [audioInputDevices, setAudioInputDevices] = useState<AudioDevice[]>([]);
     const [audioOutputDevices, setAudioOutputDevices] = useState<AudioDevice[]>([]);
     const [selectedInputDeviceId, setSelectedInputDeviceId] = useState(() => getLastAudioDevices().input ?? 'default');
@@ -514,6 +522,9 @@ export function useStreamSettings() {
             setWebTransportMissing(stringOr(message.reason) ?? null);
         }
         if (message.type === "effectiveCursorState" && typeof message.value === "boolean") setEffectiveCursor(message.value);
+        if ((message.type === "pipelineStatusUpdate" || message.type === "sidebarButtonStatusUpdate") && message.dawInput !== undefined) {
+            setDawCapture(isDawCapture(message.dawInput) ? message.dawInput : null);
+        }
         if (message.type === "audioCodingUpdate") setAudioRaw(typeof message.pcm === "boolean" ? message.pcm : null);
         if (message.type === "displayRefresh") {
     const rate = numberOr(message.rate);
@@ -619,11 +630,11 @@ export function useStreamSettings() {
     const microphone = serverSettings?.microphone_enabled;
     const audioOff = serverSettings?.audio_enabled?.value === false;
     /**
-     * Whether the session can never hear the browser's microphone: the server
-     * has audio off, or the microphone locked off. Null until its settings
-     * arrive.
+     * Whether the session can never hear the browser's audio devices: the server
+     * has audio off, or the microphone locked off with no DAW input. Null until
+     * its settings arrive.
      */
-    const microphoneUnheard = serverSettings ? audioOff || (microphone?.value === false && !!microphone.locked) : null;
+    const microphoneUnheard = serverSettings ? audioOff || (microphone?.value === false && !!microphone.locked && !renderable.dawInput) : null;
     const audioDevicesRequested = useRef(false);
     const [audioOutputsUnnamed, setAudioOutputsUnnamed] = useState(false);
     /** Fills the pickers' lists with the devices the browser named; the speakers among them. */
@@ -940,6 +951,9 @@ export function useStreamSettings() {
         audioBufferSize: audioBufferChoices.length > 1 && picksAudioFormat,
         audioLowLatencyHint: renderable.audioLowLatencyHint && picksAudioFormat,
         audioInputDevice: renderable.audioInputDevice,
+        dawInput: renderable.dawInput && !audioOff && !isSecondaryDisplay,
+        dawInputBuffer: serverSettings?.daw_input_buffer !== undefined && isSettingRenderable(serverSettings.daw_input_buffer),
+        dawInputPacket: dawInputPacketSelectable(),
         hidpi: !isSecondaryDisplay && renderable.hidpi,
         forceAligned: !isSecondaryDisplay && renderable.forceAlignedResolution,
         uiScaling: !isSecondaryDisplay && renderable.uiScaling,
@@ -1012,6 +1026,19 @@ export function useStreamSettings() {
         audioLowLatencyHint, toggleAudioLowLatencyHint: () => writeConditional(AUDIO_LOW_LATENCY_HINT_SPEC, !audioLowLatencyHint, setAudioLowLatencyHint, { persist: true }),
         audioInputDevices, audioOutputDevices, selectedInputDeviceId, selectedOutputDeviceId, isOutputSelectionSupported,
         audioDeviceError, isLoadingAudioDevices, ensureAudioDevices, relistAudioDevices, audioOutputsUnnamed, askForAudioOutputs, selectAudioDevice,
+        dawCapture,
+        dawInputBuffer: Number(dawInputBuffer), dawInputBufferChoices: (serverSettings?.daw_input_buffer?.allowed ?? []).map(Number).sort((a, b) => a - b),
+        setDawInputBuffer: (samples: number) => writeConditional(DAW_INPUT_BUFFER_SPEC, String(samples), setDawInputBuffer, { persist: false }),
+        dawInputDevice,
+        selectDawInputDevice: (deviceId: string) => {
+            setDawInputDevice(deviceId);
+            window.postMessage({ type: 'setDawInputDevice', value: deviceId }, window.location.origin);
+        },
+        dawInputPacketSize,
+        selectDawInputPacket: (samples: string) => {
+            setDawInputPacketSize(Number(samples));
+            window.postMessage({ type: 'setDawInputPacket', value: samples }, window.location.origin);
+        },
         antiAliasing, toggleAntiAliasing,
         useBrowserCursors: effectiveCursor !== null ? effectiveCursor : useBrowserCursors,
         /**

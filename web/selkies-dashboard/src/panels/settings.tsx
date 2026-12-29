@@ -6,7 +6,7 @@
 
 /**
  * The video, audio, and screen settings as cards (Video: Format and
- * Performance; Audio: Quality and Devices; Screen: Display and Resolution),
+ * Performance; Audio: Quality, Devices, and DAW Input; Screen: Display and Resolution),
  * which the panel catalog (`catalog.tsx`) groups into panels: each reads the
  * one `useStreamSettings` instance `state/settings-context` holds, so a
  * layout paints them where it likes (three sections of a sidebar, three tabs
@@ -25,6 +25,7 @@ import { useDashboard } from "@/state/dashboard";
 import { RESOLUTION_PRESETS, WEBCAM_ENCODER_OPTIONS, canPlayEncoder, displayLabel, framerateLabel } from "@/state/settings";
 import { useSettings } from "@/state/settings-context";
 import { setHideOnBlur, useHideOnBlur } from "@/state/hide-on-blur";
+import { DAW_INPUT_PACKETS, DAW_INPUT_RATE } from "../../../selkies-web-core/lib/daw-capture.ts";
 import { t, tl } from "@/i18n";
 
 /** Enlarges a native range on coarse pointers, where a finger is the thumb. */
@@ -200,10 +201,9 @@ export function AudioQualitySettings() {
   );
 }
 
-/** The audio device pickers; mounting asks for the devices. */
-export function AudioDeviceSettings() {
-  const s = useSettings();
-  const { ensureAudioDevices, relistAudioDevices } = s;
+/** Lists the audio devices for the card that mounts, and again as one comes or goes. */
+function useAudioDevices() {
+  const { ensureAudioDevices, relistAudioDevices } = useSettings();
   React.useEffect(() => { ensureAudioDevices(); }, [ensureAudioDevices]);
   // A panel opened again, and a device that comes or goes while it is, list again.
   React.useEffect(() => {
@@ -212,6 +212,12 @@ export function AudioDeviceSettings() {
     navigator.mediaDevices.addEventListener("devicechange", relistAudioDevices);
     return () => navigator.mediaDevices.removeEventListener("devicechange", relistAudioDevices);
   }, [relistAudioDevices]);
+}
+
+/** The audio device pickers; mounting asks for the devices. */
+export function AudioDeviceSettings() {
+  const s = useSettings();
+  useAudioDevices();
   const deviceOptions = (devices: typeof s.audioInputDevices, selected: string) => {
     const options = devices.map((device) => ({ value: device.deviceId, label: device.label }));
     // The pick the core holds, listed even before the devices are enumerated.
@@ -238,6 +244,45 @@ export function AudioDeviceSettings() {
       ) : (!s.isLoadingAudioDevices && !s.audioDeviceError && (
         <p className="text-xs text-muted-foreground">{t('sections.audio.outputNotSupported')}</p>
       ))}
+    </>
+  );
+}
+
+/** The DAW input: the device it captures, how much sound the session holds back, and the packet size. */
+export function DawInputSettings() {
+  const s = useSettings();
+  useAudioDevices();
+  const samples = (count: number) => t('sections.audio.dawInputSamples', { samples: count, ms: (count * 1000 / DAW_INPUT_RATE).toFixed(1) });
+  const devices = [
+    { value: '', label: t('audio.defaultDevice') },
+    ...s.audioInputDevices.filter((device) => device.deviceId !== 'default').map((device) => ({ value: device.deviceId, label: device.label })),
+  ];
+  if (!devices.some((device) => device.value === s.dawInputDevice)) devices.push({ value: s.dawInputDevice, label: t('sections.audio.deviceErrorNotFound') });
+  const buffer = samples(s.dawInputBuffer);
+  return (
+    <>
+      <Field htmlFor="dawInputDeviceSelect" label={t('topMenu.dawInput')}>
+        <NativeSelect id="dawInputDeviceSelect" value={s.dawInputDevice} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}
+          onValueChange={s.selectDawInputDevice} options={devices} />
+      </Field>
+      {s.show.dawInputBuffer && (
+        <Field htmlFor="dawInputBufferSlider" label={`${t('sections.audio.dawInputBufferLabel')} ${buffer}`} title={t('sections.audio.dawInputBufferDetails')}>
+          <RangeSlider id="dawInputBufferSlider" title={t('sections.audio.dawInputBufferDetails')} className={TOUCH_RANGE} min={0} max={s.dawInputBufferChoices.length - 1} step={1} aria-valuetext={buffer}
+            value={Math.max(0, s.dawInputBufferChoices.indexOf(s.dawInputBuffer))}
+            onValueChange={(index) => s.setDawInputBuffer(s.dawInputBufferChoices[index])} />
+        </Field>
+      )}
+      {s.show.dawInputPacket && (
+        <Field htmlFor="dawInputPacketSelect" label={tl('sections.audio.dawInputPacketLabel')} title={t('sections.audio.dawInputPacketDetails')}>
+          <NativeSelect id="dawInputPacketSelect" title={t('sections.audio.dawInputPacketDetails')} value={String(s.dawInputPacketSize)}
+            onValueChange={s.selectDawInputPacket} options={DAW_INPUT_PACKETS.map((size) => ({ value: String(size), label: samples(size) }))} />
+        </Field>
+      )}
+      {s.dawCapture && (
+        <p id="dawInputCapturing" className="text-xs text-muted-foreground">
+          {t('sections.audio.dawInputCapturing', { channels: s.dawCapture.channels, rate: (s.dawCapture.rate ?? DAW_INPUT_RATE) / 1000 })}
+        </p>
+      )}
     </>
   );
 }

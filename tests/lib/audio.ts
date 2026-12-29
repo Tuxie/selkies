@@ -19,29 +19,31 @@ export const CAPTURE_RATE = 48_000;
 export const TONE_HZ = 1000;
 
 /**
- * Write a mono 16-bit WAV of the tone.
+ * Write a 16-bit WAV of the tone, or of one tone a channel.
  * @param path Where.
  * @param seconds How long.
  * @param amplitude Its peak.
+ * @param tones The frequency in each channel.
  */
-export function toneWav(path: string, seconds = 2, amplitude = 11_000): void {
+export function toneWav(path: string, seconds = 2, amplitude = 11_000, tones: readonly number[] = [TONE_HZ]): void {
     const n = CAPTURE_RATE * seconds;
-    const wav = Buffer.alloc(44 + n * 2);
+    const frame = tones.length * 2;
+    const wav = Buffer.alloc(44 + n * frame);
     wav.write('RIFF', 0, 'ascii');
-    wav.writeUInt32LE(36 + n * 2, 4);
+    wav.writeUInt32LE(36 + n * frame, 4);
     wav.write('WAVEfmt ', 8, 'ascii');
     wav.writeUInt32LE(16, 16);
     wav.writeUInt16LE(1, 20);
-    wav.writeUInt16LE(1, 22);
+    wav.writeUInt16LE(tones.length, 22);
     wav.writeUInt32LE(CAPTURE_RATE, 24);
-    wav.writeUInt32LE(CAPTURE_RATE * 2, 28);
-    wav.writeUInt16LE(2, 32);
+    wav.writeUInt32LE(CAPTURE_RATE * frame, 28);
+    wav.writeUInt16LE(frame, 32);
     wav.writeUInt16LE(16, 34);
     wav.write('data', 36, 'ascii');
-    wav.writeUInt32LE(n * 2, 40);
+    wav.writeUInt32LE(n * frame, 40);
     for (let i = 0; i < n; i++) {
         // As Python's int(): toward zero.
-        wav.writeInt16LE(Math.trunc(amplitude * Math.sin(2 * Math.PI * TONE_HZ * i / CAPTURE_RATE)), 44 + i * 2);
+        tones.forEach((hz, c) => { wav.writeInt16LE(Math.trunc(amplitude * Math.sin(2 * Math.PI * hz * i / CAPTURE_RATE)), 44 + i * frame + c * 2); });
     }
     writeFileSync(path, wav);
 }

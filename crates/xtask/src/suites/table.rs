@@ -874,6 +874,13 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     Suite {
+        path: "e2e/daw_input.spec.ts",
+        tier: "e2e",
+        timeout: 600,
+        selectors: &["websockets", "webtransport", "webrtc"],
+        name: None,
+    },
+    Suite {
         path: "e2e/media_on_start.spec.ts",
         tier: "e2e",
         timeout: 900,

@@ -354,6 +354,11 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   // Safari has no Web MIDI, nor has a page that did not come over HTTPS.
   r.midiToggle = isSettingRenderable(s.midi_enabled) && 'requestMIDIAccess' in navigator;
 
+  // Uncompressed sound in small packets, which WebRTC does not carry, nor an older server take.
+  r.dawInput = s.daw_input_enabled !== undefined && s.mode?.value !== 'webrtc'
+    && (s.daw_input_enabled.value === true || isSettingRenderable(s.daw_input_enabled));
+  r.dawInputToggle = r.dawInput && isSettingRenderable(s.daw_input_enabled);
+
   r.enableRateControl = shown('enable_rate_control');
   const transferValue = s.file_transfers?.value;
   const transfers = Array.isArray(transferValue) ? transferValue.filter((t): t is string => typeof t === 'string') : undefined;
