@@ -19,12 +19,14 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use selkies_rtc::ice::IceTopology;
+use selkies_rtc::rtp::codecs::Codec;
+use selkies_rtc::rtp::receiver::ReceivedFrame;
 use selkies_rtc::sctp::Message;
 use selkies_rtc::signaling::{ClientType, Inbound, Outbound, socket};
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::broadcast;
 
-use crate::audio::AudioPacket;
+use crate::audio::{AudioPacket, StereoInput};
 use crate::clipboard::outbound::ClipboardHost;
 use crate::clipboard::{Clipboard, Payload, Policy as ClipboardPolicy, Session};
 use crate::display::{Layout, Layouts};
@@ -37,11 +39,12 @@ use crate::stats::StreamWatch;
 use crate::webrtc::channel::{ChannelOut, ChannelTx};
 use crate::webrtc::engine::{EngineHost, PeerRequest, RtcEngine};
 use crate::webrtc::host::{DisplayPlane, PipelineFactory, PixelPipelines, ServerPlane, WebRtcDeps};
-use crate::webrtc::peer::{ChannelKind, PeerState};
+use crate::webrtc::peer::{ChannelKind, PeerState, Uplink};
 use crate::webrtc::pipeline::{
     MediaPipeline, PipelineAudio, PipelineConfig, PipelineHost, PixelPipeline,
 };
 use crate::webrtc::service::{Timings, WebRtcService};
+use crate::webrtc::uplink::{StereoState, on_frame};
 use crate::webrtc::wiring::{RtcClipboardHost, RtcInputHost};
 use crate::ws::host::{CaptureHandle, LayoutOutcome};
 use crate::ws::steer::{RateHold, START_KBPS, start_kbps};
@@ -523,6 +526,7 @@ impl Rig {
             display: plane.clone(),
             pipelines: factory.clone(),
             audio: None,
+            stereo: None,
             webcam: Arc::new(FakeWebcam),
             stats: Arc::new(FakeStats),
             supervisor: supervisor.clone(),
@@ -2120,6 +2124,7 @@ mod probe {
                     made: Mutex::new(HashMap::new()),
                 }),
                 audio: None,
+                stereo: None,
                 webcam: Arc::new(FakeWebcam),
                 stats: Arc::new(FakeStats),
                 supervisor: mode.clone(),
@@ -4212,4 +4217,39 @@ async fn a_page_s_waiting_signaling_is_bounded() {
     }));
     assert!(matches!(events.recv().await, Some(ClientEvent::Sdp { .. })));
     assert!(queue.send(candidate()), "room again");
+}
+
+/// The stereo input is whoever's who may speak, as the microphone is: a viewer's packets go no
+/// further than the engine.
+#[tokio::test]
+async fn a_viewer_plays_nothing_into_the_stereo_input() {
+    let (engine, _host) = engine_rig();
+    start(&engine, "c1", ClientType::Controller, "primary").await;
+    start(&engine, "v1", ClientType::Viewer, "primary").await;
+    for (peer, heard) in [("c1", true), ("v1", false)] {
+        let state = StereoState::new(StereoInput::off(), 1);
+        engine.peers.lock().get_mut(peer).unwrap().stereo = Some(state);
+        let packet = ReceivedFrame {
+            codec: Codec::Opus,
+            data: Bytes::from_static(&[0xfc, 0xff, 0xfe]),
+            rtp_timestamp: 480,
+            timestamp: 480,
+            ssrc: 1,
+        };
+        on_frame(&engine, peer, Uplink::Stereo, packet);
+        let peers = engine.peers.lock();
+        let state = peers.get(peer).unwrap().stereo.as_ref().unwrap();
+        assert_eq!(state.latest.is_some(), heard, "{peer}");
+    }
+}
+
+/// A page offers a stereo input only where the session can have one, whatever the setting says.
+#[tokio::test]
+async fn a_page_is_told_of_no_stereo_input_where_there_is_none() {
+    let rig = Rig::new((1920, 1080), Timings::default());
+    let payload = rig.service.server_settings_payload("primary");
+    assert_eq!(
+        payload["settings"]["stereo_input_enabled"],
+        json!({"value": false})
+    );
 }

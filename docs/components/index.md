@@ -131,11 +131,12 @@ Opus is the default on every transport, since every browser plays it by specific
 
 ### Client Uplinks
 
-All are off by default and need a secure context in the browser; see [Usage](../usage.md#microphone-and-webcam).
+All start switched off and need a secure context in the browser; see [Usage](../usage.md#microphone-and-webcam).
 
 | Uplink | Selected with | Codec | Delivered to the session as |
 |---|---|---|---|
 | Microphone | `--microphone-enabled` | Opus (WebRTC) or Opus over the WebSocket | a PulseAudio source, through the same sound server the capture reads; on Windows, sound played into a [virtual cable](../windows-drivers.md#sound) |
+| Stereo input | `--stereo-input-enabled` | Opus or 32-bit float samples over the WebSocket, Opus over WebTransport and WebRTC | a PipeWire `Audio/Source` node, Selkies Stereo, beside the microphone |
 | Webcam | `--webcam-enabled` | H.264, VP8, VP9, AV1, H.265, or MJPEG, chosen by `--webcam-encoder` (`auto` measures the client) | a V4L2 device: the [V4L2 Interposer](v4l2-interposer.md) socket, a v4l2loopback device, or a PipeWire `Video/Source` node; on Windows 11, [a camera of the computer](../windows.md#webcam) |
 | [MIDI devices](../usage.md#midi-devices) | `--midi-enabled` | MIDI 1.0 messages, stamped by the browser | a PipeWire `Midi/Source` node each, and an ALSA sequencer port where `/dev/snd/seq` opens |
 

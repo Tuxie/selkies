@@ -4586,6 +4586,7 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "libc",
+ "libloading 0.9.1",
  "libpulse-binding",
  "opusic-sys",
  "pyo3",

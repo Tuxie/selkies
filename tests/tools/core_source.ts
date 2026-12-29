@@ -16,6 +16,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { INPUT_RATE } from '../../web/selkies-web-core/lib/audio-inputs.ts';
 import { createStripeClock } from '../../web/selkies-web-core/lib/stripe-clock.ts';
 import { createChunkStamp } from '../../web/selkies-web-core/lib/chunk-stamp.ts';
 import { createFrameFit } from '../../web/selkies-web-core/lib/fit-frame.ts';
@@ -26,6 +27,8 @@ import { isSkiaWebKit } from '../../web/selkies-web-core/lib/util.ts';
 export const WEB = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'web', 'selkies-web-core');
 /** The WebSockets core, which holds the workers and worklets as templates. */
 export const CORE = join(WEB, 'selkies-ws-core.ts');
+/** The sound inputs, which hold their worklet and worker as templates. */
+export const SOUND_INPUT = join(WEB, 'lib', 'sound-input.ts');
 
 /** A web-core source as the JavaScript its types strip to, which is what a worker runs. */
 export const readSource = (file: string): string => stripTypeScriptTypes(readFileSync(file, 'utf8'));
@@ -95,6 +98,9 @@ export function bind(expression: string, scope: Record<string, unknown>): (...ar
 /** Helpers a worker source splices in that its own module imports. */
 const IMPORTED: Record<string, (...args: never[]) => unknown> = { createStripeClock, createChunkStamp, createFrameFit, createPresentMeter, isSkiaWebKit };
 
+/** Numbers a worker source splices in that its own module imports. */
+const IMPORTED_VALUES: Record<string, number> = { INPUT_RATE };
+
 /** Module sources a worker splices in whole, by their `?raw` import name. */
 const RAW_SOURCES: Record<string, () => string> = {
     wireCodecsSource: () => readSource(join(WEB, 'lib', 'wire-codecs.ts')).replace(/^export /gm, ''),
@@ -118,6 +124,7 @@ function splice(text: string, token: string): string {
     // The encoder candidate table is spliced empty: the track path is what is
     // under test here, and the ladder that reads it has coverage of its own.
     if (/^JSON\.stringify\(\w+\)$/.test(token)) return '[]';
+    if (token in IMPORTED_VALUES) return String(IMPORTED_VALUES[token]);
     if (/^\w+$/.test(token)) return literal(text, token);
     throw new Error(`no rule for \${${token}}`);
 }

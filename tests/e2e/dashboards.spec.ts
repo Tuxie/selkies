@@ -1681,8 +1681,8 @@ async function leastHeld(page: Page): Promise<number> {
  * reload, 2.5 ms among them. A shared viewer leaves PCM on. An operator's size
  * starts the slider, holds its reserve on a page that picked none, and hides
  * the slider where it is the only one, as a lock does the hint's switch. A mono
- * session's raw samples are played by a mono player. WebRTC and WebTransport
- * show none of the three.
+ * session's raw samples are played by a mono player. WebTransport shows
+ * the hint alone of the three, and WebRTC none.
  */
 async function audioBlock(host: Host, dashboard: string, engine: Engine = 'chromium'): Promise<Checks> {
     const res = new Checks(`audio-${dashboard}-${engine}`);
@@ -1822,8 +1822,13 @@ async function audioBlock(host: Host, dashboard: string, engine: Engine = 'chrom
         page = await opened(browser, url, 'webtransport', '#audioBitrateSlider');
         s = await audioShown(page);
         const coded = await host.log(start);
-        res.check('so does WebTransport, whose sound is Opus whatever is set', s.bitrate !== null && !s.bitrateLocked && s.codec === null && s.buffer === null
-            && s.hint === null && coded.includes('Opus at ') && !coded.includes('raw PCM'), [s, coded.slice(-600)]);
+        res.check('WebTransport shows no codec or buffer, as its sound is Opus whatever is set', s.bitrate !== null && !s.bitrateLocked && s.codec === null && s.buffer === null
+            && coded.includes('Opus at ') && !coded.includes('raw PCM'), [s, coded.slice(-600)]);
+        const usual = s;
+        await page.locator('#audioLowLatencyHintToggle').click({ timeout: 5000 });
+        await sleep(3000);
+        s = await audioShown(page);
+        res.check('the hint is there over WebTransport too, and rebuilds the playback', usual.hint === 'false' && usual.asked === 'interactive' && s.hint === 'true' && s.asked === 0, [usual, s]);
         const back = await host.mark();
         await page.evaluate(() => fetch('/api/switch', { method: 'POST', body: JSON.stringify({ mode: 'websockets' }) }));
         await sleep(5000);
@@ -1831,8 +1836,8 @@ async function audioBlock(host: Host, dashboard: string, engine: Engine = 'chrom
         await sleep(1000);
         s = await audioShown(page);
         const recoded = await host.log(back);
-        res.check('and the three are back, the codec in force, once the mode is WebSockets',
-            s.codec === 'pcm' && s.buffer !== null && s.hint === 'false' && recoded.includes('raw PCM'), [s, recoded.slice(-600)]);
+        res.check('and they are back, the codec in force, once the mode is WebSockets',
+            s.codec === 'pcm' && s.buffer !== null && s.hint === 'true' && recoded.includes('raw PCM'), [s, recoded.slice(-600)]);
     } finally {
         await browser.close();
         pulseUnload(tone);

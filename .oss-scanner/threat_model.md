@@ -96,7 +96,8 @@
   server speaks only to a pipe that its own user, SYSTEM, or the Administrators own, which learns who calls and
   cannot act as the caller. Native media entry
   points include browser webcam bitstreams and H.264 SPS input in `crates/pixelflux/src/{webcam,encoders/sps.rs}`,
-  microphone Opus and RED in `crates/pcmflux/src/red.rs`, the Computer Use action and recorder requests in
+  microphone Opus and RED in `crates/pcmflux/src/red.rs`, the packets of the stereo input in
+  `crates/pcmflux/src/stereo/packet.rs`, the Computer Use action and recorder requests in
   `crates/pixelflux/src/computer_use.rs` (JSON a token holder sends), and untrusted Wayland buffers and local
   recording, webcam, and Ogg sockets, and what a VNC server sends the capture source `crates/pixelflux/src/vnc`
   connects to where `CaptureSettings::vnc_url` names one (`SELKIES_VNC_URL`, its login `SELKIES_VNC_USERNAME` and
@@ -139,6 +140,13 @@
   picture at a time within a bound of its sides and memory, and `GET /api/media/artwork/{id}` (controller-only) serves
   a new image of the decoded pixels. On Windows the players are the media sessions its own controls show (`media/sessions_win.rs`),
   under the same bounds, and a picture is the bytes the application hands over, never an address. Serving bytes it did not encode, or a file through a redirect, is a defect.
+- The client's stereo input (`stereo_input_enabled`, there unless the settings turn it off or lock the microphone off;
+  `audio/stereo.rs`, `crates/pcmflux/src/stereo`): the `0x0A` frame of the WebSocket and WebTransport, or a second audio
+  section of the WebRTC peer, for whoever may feed the microphone, is two channels of sound, as at most 2048 frames of
+  plain samples or one Opus packet of at most 3832 bytes, checked before anything is kept of it, for one PipeWire source
+  of the session, which records nothing and sends nothing back. A packet names nothing, a session has one such source
+  however many connections send, and its buffer is fixed, of which no more is held back than 86 ms by the client's word
+  and 61 ms by how late its packets come.
 - The client's MIDI devices (`midi_enabled`, off by default; `midi/mod.rs`, `crates/pixelflux/src/midi`): the
   `midi,` verb (controller-only, held to secure mode's input token like `cmd`) names an input, up to 32 a session
   (64 with those still closing), and plays whole MIDI messages of up to 16 KiB into it. The name is cut to 50 bytes,
@@ -481,14 +489,15 @@ route, verb, or confinement boundary above.
   dtls|mdns|rtp|sctp|sdp|signaling|srtp|stun|turn` on a nightly toolchain, seeds in `fuzz/seeds/<target>`).
 - The scanner also runs pixelflux with `--features python` and with `--no-default-features --features openh264`,
   and pcmflux with `--features python`. The pixelflux suites cover SPS/webcam decoding, Computer-Use requests, and
-  VA-API through a pure-Rust mock driver; pcmflux covers RED parsing and Ogg page construction and round trips.
+  VA-API through a pure-Rust mock driver; pcmflux covers RED and stereo input parsing and Ogg page construction and round trips.
   GPU, render-node, encoder-device, and physical sound-server tests remain `#[ignore]` without their hardware.
   `crates/pixelflux/fuzz` drives the SPS reads, the frame-kind reads the webcam uplink runs on a client's
   bitstream, the messages of a client's MIDI devices, and what a VNC server sends (`sps`, `keyframe`, `midi`,
   `vnc`), `crates/selkies/fuzz` the window of an upload on credit (`credit`), the messages a page sends over
   WebTransport (`webtransport_frame`), and what the server sends the secure-desktop helper of Windows
-  (`secure_desktop`), and `crates/pcmflux/fuzz` drives RED, beside the WebRTC targets. QUIC and HTTP/3 are parsed by
-  `quinn-proto` and `web-transport-proto`, not here, so they have no target of their own.
+  (`secure_desktop`), and `crates/pcmflux/fuzz` drives RED and the stereo input (`red`, `stereo`),
+  beside the WebRTC targets. QUIC and HTTP/3 are parsed by `quinn-proto` and `web-transport-proto`, not here, so
+  they have no target of their own.
 - The full server needs a display, PulseAudio and a GPU or software encoder; reproducers that need no display are
   preferred.
 

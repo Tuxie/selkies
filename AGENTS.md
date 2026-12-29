@@ -219,12 +219,13 @@ page's word, and the streams a page opens over WebTransport; on Windows, what th
 SYSTEM, and what a client or a game sends the gamepad driver; and what a virtual machine's guest writes to its agent's
 peer in `selkies-qemu`), `sps`, `keyframe`, `midi`, and `vnc` for pixelflux (the sequence parameter set reads and
 rewrites, the frame-kind reads the webcam uplink runs on a client's bitstream before any decoder, the messages of a
-client's MIDI devices, and what a VNC server sends its capture source), and `red` for pcmflux. Code that parses bytes a
-peer, a client, or another local account controls gets a target, a seed corpus where valid inputs are hard to stumble
-on, and its source among the workflow's `pull_request` paths. Native fuzz targets compile their parser modules directly
-so the builder needs no media libraries, standing in for what those modules reach elsewhere in their crate; the
-`clippy-fuzz` hook (`scripts/ci/clippy-fuzz.sh`) checks every target on each commit and push, with the `fuzzing` cfg
-`cargo fuzz` builds with. A crash is fixed at its cause, and its input joins the corpus.
+client's MIDI devices, and what a VNC server sends its capture source), and `red` and `stereo` for
+pcmflux. Code that parses bytes a peer, a client, or another local account controls gets a target, a seed corpus
+where valid inputs are hard to stumble on, and its source among the workflow's `pull_request` paths. Native fuzz
+targets compile their parser modules directly so the builder needs no media libraries, standing in for what those
+modules reach elsewhere in their crate; the `clippy-fuzz` hook (`scripts/ci/clippy-fuzz.sh`) checks every target on
+each commit and push, with the `fuzzing` cfg `cargo fuzz` builds with. A crash is fixed at its cause, and its input
+joins the corpus.
 
 CodeQL's code scanning and the other checkers (clippy, rustfmt, ruff, codespell, eslint and tsc through pre-commit;
 cargo-deny's advisories, licenses and bans; Dependabot's alerts; Snyk's (its GitHub app's pull-request checks, daily

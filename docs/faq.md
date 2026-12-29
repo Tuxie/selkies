@@ -141,7 +141,7 @@ In the order of what they gain:
 
 Heavy background jobs, such as backups or builds, on the server or the client may also cause crackles while they run. Run them at another time or at a low priority.
 
-Use the WebSockets mode, the default. Over WebRTC and WebTransport the sound is always Opus and the menu shows none of these three settings, and over WebRTC the browser buffers the audio itself, about 30 ms more.
+Use the WebSockets mode, the default. Over WebRTC and WebTransport the sound is always Opus and the menu shows neither Audio Codec nor Target Buffer. Over WebRTC the browser also buffers the audio itself, about 30 ms more, and takes no Low Latency Hint.
 
 To change what users start with, set `--audio-codec` (`SELKIES_AUDIO_CODEC`), `--audio-target-buffer-ms` (`SELKIES_AUDIO_TARGET_BUFFER_MS`), and `--audio-low-latency-hint` (`SELKIES_AUDIO_LOW_LATENCY_HINT`) on the server. For the first two a list, such as `pcm,opus` or `40,10,20`, sets the default and the choices, while a single value fixes it and hides the control. For the hint, `true` turns it on and `true|locked` or `false|locked` also hides the switch.
 

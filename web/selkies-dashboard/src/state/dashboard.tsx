@@ -35,7 +35,8 @@ import { PALETTE_CHORDS, PALETTE_KEYS, TOUCH_SCROLL_KEY, TRACKPAD_SPEEDS, TRACKP
   formatChord, parseChord, readUserChords, writeUserChords, type ChordEvent } from "../../../selkies-web-core/lib/touch-controls.ts";
 import { computeRenderableSettings, displayLimit, displaysOf, getLastDisplays, getLastServerSettings, getPrefixedKey, getPrintJobs, hardwareKeyboard, hostDisplayCount,
   displayId as initialDisplayId, isMobileClient, isSecondaryDisplay, isViewerUrlMode, isViewOnlyShare, onCoreMessage, serverSettingsOf,
-  storedBool, type Renderable, type ServerSettings, storeItem } from "@/utils";
+  getAudioInputPicks, storedBool, type Renderable, type ServerSettings, storeItem } from "@/utils";
+import { INPUT_DISABLED } from "../../../selkies-web-core/lib/audio-inputs.ts";
 import { freeDisplayId, getStorageAppName, isDisplayId, ownTabId } from "../../../selkies-web-core/lib/util.ts";
 import { dropKept, keepForReload, keptForReload } from "../../../selkies-web-core/lib/page-storage.ts";
 import { LAYOUTS, layoutById, resolveLayout, storeLayout, type LayoutSpec } from "@/layouts";
@@ -112,6 +113,8 @@ export interface DashboardState {
   webcam: boolean;
   gamepad: boolean;
   midi: boolean;
+  /** Whether neither the microphone nor the stereo input has a device to turn on. */
+  inputsDisabled: boolean;
   toggleVideo: () => void;
   toggleAudio: () => void;
   toggleMicrophone: () => void;
@@ -251,7 +254,11 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const [isGamingMode, setIsGamingMode] = React.useState(false);
   const [video, setVideo] = React.useState(true);
   const [audio, setAudio] = React.useState(true);
-  const [microphone, setMicrophone] = React.useState(false);
+  const [voice, setVoice] = React.useState(false);
+  const [stereoInput, setStereoInput] = React.useState(false);
+  // One button for both of the sound inputs.
+  const microphone = voice || stereoInput;
+  const [inputPicks, setInputPicks] = React.useState(getAudioInputPicks);
   const [webcam, setWebcam] = React.useState(false);
   const [gamepad, setGamepad] = React.useState(true);
   const [midi, setMidi] = React.useState(false);
@@ -337,6 +344,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
       switch (message.type) {
         case "serverSettings":
           setServerSettings(serverSettingsOf(message.payload));
+          setInputPicks(getAudioInputPicks());
           break;
         case "displaysUpdate":
           setDisplays(displaysOf(message.displays));
@@ -351,7 +359,8 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
         case "sidebarButtonStatusUpdate":
           if (message.video !== undefined) setVideo(message.video === true);
           if (message.audio !== undefined) setAudio(message.audio === true);
-          if (message.microphone !== undefined) setMicrophone(message.microphone === true);
+          if (message.microphone !== undefined) setVoice(message.microphone === true);
+          if (message.stereoInput !== undefined) setStereoInput(message.stereoInput === true);
           if (message.webcam !== undefined) setWebcam(message.webcam === true);
           if (message.midi !== undefined) setMidi(message.midi === true);
           if (message.gamepad !== undefined) {
@@ -359,6 +368,9 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
             // Gamepad input off takes the touch overlay down with it: its presses would go nowhere.
             if (message.gamepad === false) hideTouchGamepad();
           }
+          break;
+        case "audioDeviceSelected":
+          setInputPicks(getAudioInputPicks());
           break;
         case "gamepadControl":
           if (typeof message.enabled === "boolean") setGamepad(message.enabled);
@@ -687,6 +699,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     }
   }, [displays, launchWindow]);
 
+  const inputsDisabled = inputPicks.voice === INPUT_DISABLED && (inputPicks.stereo === INPUT_DISABLED || !renderable.stereoInputDevice);
   const state: DashboardState = {
     serverSettings,
     renderable,
@@ -702,7 +715,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     layout,
     layoutChoices,
     setLayout,
-    video, audio, microphone, webcam, gamepad, midi,
+    video, audio, microphone, webcam, gamepad, midi, inputsDisabled,
     toggleVideo: () => post({ type: "pipelineControl", pipeline: "video", enabled: !video }),
     toggleAudio: () => post({ type: "pipelineControl", pipeline: "audio", enabled: !audio }),
     toggleMicrophone: () => post({ type: "pipelineControl", pipeline: "microphone", enabled: !microphone }),

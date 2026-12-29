@@ -4,7 +4,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! A peer's microphone and camera: what its receive-only sections carry into the desktop.
+//! A peer's microphone, stereo input, and camera: what its receive-only sections carry into the
+//! desktop.
 //!
 //! The encoded payload goes straight into pcmflux or pixelflux, undecoded here. RED (loss
 //! resilience) is gated by `audio_redundancy`: when on, the offer takes it and pcmflux de-frames
@@ -19,13 +20,17 @@
 //! down for the next packet to reopen: swallowing it would leave this peer's mic silent for good.
 //! Playback is per peer: a closing peer never silences the others.
 //!
+//! The stereo input rides a section of its own, in plain Opus, and is played by whatever
+//! transport's [`StereoInput`] the session has, for whoever may speak. It keeps its own reserve, so
+//! its packets come as they arrive.
+//!
 //! The camera's first frame brings the shared camera up off the task; frames until then are dropped
 //! and the decoder's first key-frame request becomes a PLI, so the stream starts clean. The start
 //! latch is released on success, or a while after a failure ([`bring_up`]), so a camera that cannot
 //! start is tried again and not at every frame.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use log::{error, info};
 use pcmflux::AudioPlayback;
@@ -35,7 +40,7 @@ use selkies_rtc::signaling::ClientType;
 use serde_json::Value as Json;
 use tokio::sync::mpsc;
 
-use crate::audio::microphone_playback_settings;
+use crate::audio::{StereoInput, microphone_playback_settings};
 use crate::core::Role;
 use crate::input::authority::may_feed_microphone;
 use crate::settings::settings;
@@ -48,6 +53,9 @@ const MIC_QUEUE: usize = 64;
 /// Floor between a camera's key-frame requests.
 const CAMERA_KEYFRAME_FLOOR_S: f64 = 0.25;
 
+/// How long a stereo input is still before its next packet begins another capture.
+const STEREO_LAPSE: Duration = Duration::from_millis(500);
+
 /// One peer's microphone: the playback task behind a queue.
 #[derive(Default)]
 pub struct MicState {
@@ -59,6 +67,31 @@ impl MicState {
     /// Retire the peer's playback.
     pub fn stop(self) {
         drop(self.queue);
+    }
+}
+
+/// One peer's stereo input.
+pub struct StereoState {
+    input: Arc<StereoInput>,
+    /// The connection it plays as.
+    conn: u64,
+    /// When its newest packet came.
+    pub(super) latest: Option<Instant>,
+}
+
+impl StereoState {
+    /// The input of the connection `conn`.
+    pub fn new(input: Arc<StereoInput>, conn: u64) -> StereoState {
+        StereoState {
+            input,
+            conn,
+            latest: None,
+        }
+    }
+
+    /// Let another connection play.
+    pub fn stop(self) {
+        self.input.leave(self.conn);
     }
 }
 
@@ -82,8 +115,41 @@ impl WebcamState {
 pub fn on_frame(engine: &Arc<RtcEngine>, peer: &str, uplink: Uplink, frame: ReceivedFrame) {
     match uplink {
         Uplink::Microphone => on_mic(engine, peer, frame),
+        Uplink::Stereo => on_stereo(engine, peer, frame),
         Uplink::Webcam => on_webcam(engine, peer, frame),
     }
+}
+
+/// Whether a peer may speak into the desktop now; `None` once it is gone.
+fn may_speak(engine: &Arc<RtcEngine>, peer: &str) -> Option<bool> {
+    let (client_type, token) = {
+        let peers = engine.peers.lock();
+        let entry = peers.get(peer)?;
+        (entry.client_type, entry.client_token.clone())
+    };
+    Some(may_feed_microphone(
+        &engine.input_sender(client_type, token.as_deref(), &Json::Null),
+        settings().enable_collab().on,
+    ))
+}
+
+fn on_stereo(engine: &Arc<RtcEngine>, peer: &str, frame: ReceivedFrame) {
+    if frame.data.is_empty() || may_speak(engine, peer) != Some(true) {
+        return;
+    }
+    let mut peers = engine.peers.lock();
+    let Some(entry) = peers.get_mut(peer) else {
+        return;
+    };
+    let Some(state) = entry.stereo.as_mut() else {
+        return;
+    };
+    let now = Instant::now();
+    let latest = state.latest.replace(now);
+    let first = latest.is_none_or(|at| now.duration_since(at) > STEREO_LAPSE);
+    let (input, conn) = (Arc::clone(&state.input), state.conn);
+    drop(peers);
+    input.write_opus(conn, &frame.data, frame.rtp_timestamp, first);
 }
 
 fn on_mic(engine: &Arc<RtcEngine>, peer: &str, frame: ReceivedFrame) {
@@ -92,15 +158,9 @@ fn on_mic(engine: &Arc<RtcEngine>, peer: &str, frame: ReceivedFrame) {
     }
     let red = frame.codec == Codec::Red;
     let timestamp = red.then_some(i64::from(frame.rtp_timestamp));
-    let (client_type, token) = {
-        let peers = engine.peers.lock();
-        let Some(entry) = peers.get(peer) else { return };
-        (entry.client_type, entry.client_token.clone())
+    let Some(allowed) = may_speak(engine, peer) else {
+        return;
     };
-    let allowed = may_feed_microphone(
-        &engine.input_sender(client_type, token.as_deref(), &Json::Null),
-        settings().enable_collab().on,
-    );
     let queue = {
         let mut peers = engine.peers.lock();
         let Some(state) = peers.get_mut(peer).and_then(|p| p.mic.as_mut()) else {

@@ -32,7 +32,8 @@
  * candidates are exchanged the same way, non-relay ones dropped when
  * `forceTurn` is set. The server's video and audio arrive as media tracks
  * on the given element; the audio and video m-lines it offers recvonly are
- * reserved as sendonly transceivers for the microphone and the webcam, which
+ * reserved as sendonly transceivers for the microphone, the stereo input (the
+ * second audio one), and the webcam, which
  * are attached later with `replaceTrack` and no renegotiation.
  *
  * Everything else rides the two data channels the server creates: input and
@@ -50,6 +51,7 @@
  * @module
  */
 
+import { inputConstraints } from './audio-inputs.ts';
 import type { WebRTCSignaling } from './signaling.ts';
 import type { DisplayLayouts, Input } from './input.ts';
 import type { ServerSettingEntry } from './conditional-settings.ts';
@@ -225,6 +227,16 @@ function isDataChannelMessage(value: unknown): value is DataChannelMessage {
 /** Whether a message is the clipboard's. */
 function isClipboardMessage(msg: DataChannelMessage): msg is ClipboardChannelMessage {
 	return CLIPBOARD_MESSAGES.some((t) => t === msg.type);
+}
+
+/** What carries one of the sound inputs. */
+interface SoundUplink {
+	/** Sendonly transceiver the server reserved for it, or null. */
+	transceiver: RTCRtpTransceiver | null;
+	/** Its capture, null until the user enables it. */
+	stream: MediaStream | null;
+	/** The enable waiting on its permission prompt, which a disable meanwhile withdraws. */
+	pending: { withdrawn: boolean } | null;
 }
 
 /** The dictionary each `getStats` report is, by its `type` (W3C webrtc-stats). */
@@ -414,9 +426,9 @@ function sendOn(channel: { send(data: string | ArrayBuffer): void }, message: st
  * message of the same kind, `onconnection` the server's verdict on this
  * page's connection, true while it is poor, `onpagevisibility` the
  * server's ask for this page's visibility (`page_visibility`),
- * `onmicrophoneended` nothing, when the microphone's track ends by itself
- * (the device unplugged, its permission taken back), `onuplinkwithheld`
- * `microphone` or `webcam`, when one that is on has no m-line in a new
+ * `onmicrophoneended` and `onstereoended` nothing, when that input's track ends
+ * by itself (the device unplugged, its permission taken back), `onuplinkwithheld`
+ * `microphone`, `stereo`, or `webcam`, when one that is on has no m-line in a new
  * connection's offer, the server having locked it off, and `onstill`
  * each of the still screen's updates (lib/still-overlay.ts), which the page
  * asks for with `_still,1` as the channel opens where it is set, and
@@ -432,9 +444,8 @@ export class WebRTCClient {
     _closed = false;
     rtcPeerConfig!: PeerConfig;
     peerConnection!: RTCPeerConnection | null;
-    _micTransceiver!: RTCRtpTransceiver | null | undefined;
-    _micStream!: MediaStream | null | undefined;
-    _micPending!: { withdrawn: boolean } | null | undefined;
+    _mic: SoundUplink = { transceiver: null, stream: null, pending: null };
+    _stereo: SoundUplink = { transceiver: null, stream: null, pending: null };
     _webcamTransceiver!: RTCRtpTransceiver | null | undefined;
     _webcamStream!: MediaStream | null | undefined;
     _webcamPending!: { withdrawn: boolean } | null | undefined;
@@ -479,7 +490,8 @@ export class WebRTCClient {
     onagents!: ((message: Record<string, unknown>) => void) | null;
     onccrate!: ((...args: [number]) => void) | null;
     onmicrophoneended!: (() => void) | null;
-    onuplinkwithheld!: ((device: 'microphone' | 'webcam') => void) | null;
+    onstereoended: (() => void) | null = null;
+    onuplinkwithheld!: ((device: 'microphone' | 'stereo' | 'webcam') => void) | null;
     streams!: [kind: string, streams: readonly MediaStream[]][];
 	/**
 	 * @param signaling Signaling connection; its `onsdp` and `onice` are taken over.
@@ -515,12 +527,6 @@ export class WebRTCClient {
 
 		
 		this.peerConnection = null;
-		/** Sendonly transceiver the server reserved for the microphone, or null. */
-		this._micTransceiver = null;
-		/** Active microphone capture, null until the user enables it. */
-		this._micStream = null;
-		/** The enable waiting on its permission prompt, which a disable meanwhile withdraws. */
-		this._micPending = null;
 		/** Sendonly transceiver the server reserved for the webcam, or null. */
 		this._webcamTransceiver = null;
 		/** Active camera capture, null until the user enables it. */
@@ -756,23 +762,24 @@ export class WebRTCClient {
 	}
 
 	/**
-	 * Reserves the uplinks: the audio m-line the server offered recvonly wants
-	 * the microphone and the video m-line it offered recvonly wants the webcam
-	 * (its own stream is sendonly). The matching transceivers are marked
-	 * sendonly so a track can be attached later with `replaceTrack` and no
-	 * renegotiation; a withheld m-line leaves the transceiver null.
+	 * Reserves the uplinks: the first audio m-line the server offered recvonly wants the
+	 * microphone, the second the stereo input, and the video m-line it offered recvonly
+	 * wants the webcam (its own stream is sendonly). The matching transceivers are marked
+	 * sendonly so a track can be attached later with `replaceTrack` and no renegotiation;
+	 * a withheld m-line leaves the transceiver null.
 	 * @param remoteSdp The offer's SDP text.
 	 */
 	_prepareUplinkTransceivers(remoteSdp: string): void {
-		this._micTransceiver = null;
+		this._mic.transceiver = null;
+		this._stereo.transceiver = null;
 		this._webcamTransceiver = null;
 		if (!remoteSdp || !this.peerConnection) return;
-		const recvonlyMids: Record<string, string | null> = { audio: null, video: null };
+		const recvonlyMids: Record<string, string[]> = { audio: [], video: [] };
 		let curMid: string | null = null, curKind: string | null = null, curRecvonly = false;
 		const closeSection = (): void => {
-			if (curKind && curRecvonly && curMid !== null && recvonlyMids[curKind] === null
+			if (curKind && curRecvonly && curMid !== null
 				&& Object.prototype.hasOwnProperty.call(recvonlyMids, curKind)) {
-				recvonlyMids[curKind] = curMid;
+				recvonlyMids[curKind].push(curMid);
 			}
 		};
 		for (const line of remoteSdp.split(/\r?\n/)) {
@@ -788,22 +795,23 @@ export class WebRTCClient {
 		}
 		closeSection();
 		const transceivers = this.peerConnection.getTransceivers();
-		const reserve = (mid: string | null): RTCRtpTransceiver | null => {
-			if (mid === null) return null;
+		const reserve = (mid: string | undefined): RTCRtpTransceiver | null => {
+			if (mid === undefined) return null;
 			const tx = transceivers.find((t: RTCRtpTransceiver): boolean => t.mid === mid);
 			if (tx) {
 				try { tx.direction = 'sendonly'; } catch (e) {}
 			}
 			return tx || null;
 		};
-		this._micTransceiver = reserve(recvonlyMids.audio);
-		this._webcamTransceiver = reserve(recvonlyMids.video);
+		this._mic.transceiver = reserve(recvonlyMids.audio[0]);
+		this._stereo.transceiver = reserve(recvonlyMids.audio[1]);
+		this._webcamTransceiver = reserve(recvonlyMids.video[0]);
 		this._uplinksReserved = true;
 	}
 
 	/**
-	 * Sends the microphone and the camera that are on over the connection just
-	 * negotiated, the camera as the codec it was sent as: a `reset` keeps the
+	 * Sends the microphone, the stereo input, and the camera that are on over the
+	 * connection just negotiated, the camera as the codec it was sent as: a `reset` keeps the
 	 * devices open, so nothing prompts again, and the new senders start with no
 	 * track. A track that ended meanwhile is left out, and one the offer has no
 	 * m-line for is told to `onuplinkwithheld`, as nothing would ever send it.
@@ -818,77 +826,114 @@ export class WebRTCClient {
 			}
 		};
 		if (this.onuplinkwithheld !== null) {
-			if (this._micStream && !this._micTransceiver) this.onuplinkwithheld('microphone');
+			if (this._mic.stream && !this._mic.transceiver) this.onuplinkwithheld('microphone');
+			if (this._stereo.stream && !this._stereo.transceiver) this.onuplinkwithheld('stereo');
 			if (this._webcamStream && !this._webcamTransceiver) this.onuplinkwithheld('webcam');
 		}
-		await resume(this._micTransceiver, this._micStream && this._micStream.getAudioTracks()[0]);
+		await resume(this._mic.transceiver, this._mic.stream?.getAudioTracks()[0]);
+		await resume(this._stereo.transceiver, this._stereo.stream?.getAudioTracks()[0]);
 		await resume(this._webcamTransceiver, this.webcamTrack);
 		if (this._webcamStream) await this.setWebcamCodec(this._webcamCodec);
 	}
 
 	/**
-	 * Enables or disables the microphone: attaches a getUserMedia track to the
-	 * reserved sendonly transceiver (the browser encodes Opus over RTP), or
+	 * Enables or disables a sound input: attaches a getUserMedia track to the
+	 * sendonly transceiver reserved for it (the browser encodes Opus over RTP), or
 	 * stops it, before anything is waited for, since a dialog may hold the page
 	 * right after the call, and detaches it. Enabled while a reconnect waits for
 	 * its offer, the track goes out with that offer's answer (`_resumeUplinks`),
 	 * as the camera's does.
+	 * @param uplink The input.
 	 * @param enabled
-	 * @param deviceId Capture device, the default one when null.
-	 * @returns False when getUserMedia is unavailable;
-	 *     null when a disable withdrew the enable while its permission request
-	 *     was pending, the stream it got released at once.
-	 * @throws When the server withheld the microphone m-line (the
-	 *     microphone is disabled server-side); raised before prompting for
-	 *     permission so the UI never claims an active mic that streams nothing;
-	 *     or when the sender refuses the track, the microphone released again.
+	 * @param device Capture device, or 'default'.
+	 * @returns Whether it is as asked: false where the browser captures nothing, or
+	 *     the server withheld the m-line; null when a disable withdrew the enable
+	 *     while its permission request was pending, the stream it got released at once.
+	 * @throws When the browser refuses the capture, or the sender the track, the
+	 *     device released again.
 	 */
-	async setMicrophone(enabled: boolean, deviceId: string | null | undefined = null): Promise<boolean | null | undefined> {
-		if (enabled) {
-			if (!this._micTransceiver) {
-				throw new Error('Microphone is disabled on this server.');
-			}
-			if (this._micStream || this._micPending) return true;
-			if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return false;
-			const audio: MediaTrackConstraints = { channelCount: 1, sampleRate: 24000, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
-			if (deviceId) audio.deviceId = { exact: deviceId };
-			const pending = this._micPending = { withdrawn: false };
-			let stream: MediaStream;
-			try {
-				stream = await navigator.mediaDevices.getUserMedia({ audio, video: false });
-			} finally {
-				this._micPending = null;
-			}
-			if (pending.withdrawn) {
-				stream.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
-				return null;
-			}
-			this._micStream = stream;
-			const track = this._micStream!.getAudioTracks()[0];
-			if (track) {
-				track.addEventListener('ended', (): void => {
-					if (this._micStream === stream && this.onmicrophoneended !== null) this.onmicrophoneended();
-				});
-			}
-			if (this._uplinksReserved && this._micTransceiver && this._micTransceiver.sender && track) {
-				try {
-					await this._micTransceiver.sender.replaceTrack(track);
-				} catch (e) {
-					// Kept, a microphone reported as off would go out over the next connection.
-					stream.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
-					if (this._micStream === stream) this._micStream = null;
-					throw e;
-				}
-			}
+	async _setSound(uplink: SoundUplink, enabled: boolean, device: string): Promise<boolean | null> {
+		if (!enabled) {
+			if (uplink.pending) uplink.pending.withdrawn = true;
+			uplink.pending = null;
+			uplink.stream?.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
+			uplink.stream = null;
+			try { await uplink.transceiver?.sender.replaceTrack(null); } catch (e) { /* the connection is gone */ }
 			return true;
 		}
-		if (this._micPending) this._micPending.withdrawn = true;
-		this._micStream?.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
-		this._micStream = null;
-		if (this._micTransceiver && this._micTransceiver.sender) {
-			try { await this._micTransceiver.sender.replaceTrack(null); } catch (e) {}
+		if (uplink.stream || uplink.pending) return true;
+		if (!uplink.transceiver || !navigator.mediaDevices?.getUserMedia) return false;
+		const stereo = uplink === this._stereo;
+		const pending = uplink.pending = { withdrawn: false };
+		let stream: MediaStream;
+		try {
+			stream = await navigator.mediaDevices.getUserMedia({ audio: inputConstraints(stereo, device), video: false });
+		} finally {
+			if (uplink.pending === pending) uplink.pending = null;
+		}
+		const release = (): void => stream.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
+		if (pending.withdrawn) {
+			release();
+			return null;
+		}
+		uplink.stream = stream;
+		const track = stream.getAudioTracks()[0];
+		if (stereo) track.contentHint = 'music';
+		track.addEventListener('ended', (): void => {
+			if (uplink.stream === stream) (stereo ? this.onstereoended : this.onmicrophoneended)?.();
+		});
+		if (this._uplinksReserved) {
+			try {
+				await uplink.transceiver.sender.replaceTrack(track);
+			} catch (e) {
+				// Kept, an input reported as off would go out over the next connection.
+				release();
+				if (uplink.stream === stream) uplink.stream = null;
+				throw e;
+			}
 		}
 		return true;
+	}
+
+	/**
+	 * Enables or disables the microphone, with the browser's voice processing (`_setSound`).
+	 * @param enabled
+	 * @param device Capture device, or 'default'.
+	 * @returns As `_setSound`.
+	 * @throws As `_setSound`, and when the server withheld the microphone m-line
+	 *     (the microphone is disabled server-side), raised before prompting for
+	 *     permission so the UI never claims an active mic that streams nothing.
+	 */
+	async setMicrophone(enabled: boolean, device: string = 'default'): Promise<boolean | null> {
+		if (enabled && !this._mic.transceiver) throw new Error('Microphone is disabled on this server.');
+		return this._setSound(this._mic, enabled, device);
+	}
+
+	/**
+	 * Enables or disables the stereo input, without the browser's voice processing
+	 * (`_setSound`). The browser codes it as the server's offer asks: Opus in
+	 * stereo, in packets of 10 ms.
+	 * @param enabled
+	 * @param device Capture device, or 'default'.
+	 * @returns As `_setSound`.
+	 * @throws As `_setSound`.
+	 */
+	async setStereoInput(enabled: boolean, device: string = 'default'): Promise<boolean | null> {
+		return this._setSound(this._stereo, enabled, device);
+	}
+
+	/**
+	 * Codes the sound inputs at other bitrates than the browser's and the offer's.
+	 * @param voice The microphone's, in bits per second.
+	 * @param stereo The stereo input's.
+	 */
+	async setSoundBitrates(voice: number, stereo: number): Promise<void> {
+		for (const [{ transceiver }, bitrate] of [[this._mic, voice], [this._stereo, stereo]] as const) {
+			const params = transceiver?.sender.getParameters();
+			if (!transceiver || !params?.encodings?.length || params.encodings[0].maxBitrate === bitrate) continue;
+			params.encodings[0].maxBitrate = bitrate;
+			await transceiver.sender.setParameters(params);
+		}
 	}
 
 	/**

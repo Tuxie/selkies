@@ -26,7 +26,7 @@ use pixelflux::sink::CursorSink;
 use serde_json::{Map, Value as Json};
 use tokio::sync::broadcast;
 
-use crate::audio::{AudioDecodes, AudioPacket, MicWrite};
+use crate::audio::{AudioDecodes, AudioPacket, MicWrite, StereoWrite};
 use crate::capture::FrameBatch;
 use crate::display::Layouts;
 use crate::stats::StreamSource;
@@ -389,6 +389,17 @@ pub trait Audio: Send + Sync {
     async fn apply_initial_policy(&self, display_id: &str, viewer: bool, others_listen: bool);
     /// One connection's microphone path, named `peer` in the log.
     fn mic_uplink(&self, peer: &str) -> Box<dyn MicUplink>;
+    /// Whether the session can have a stereo input.
+    fn offers_stereo(&self) -> bool {
+        false
+    }
+    /// Play one block of the stereo input of the page `id`; a host that has none
+    /// refuses it.
+    fn play(&self, _id: ClientId, _packet: &[u8]) -> StereoWrite {
+        StereoWrite::Refused
+    }
+    /// A page left, and plays no more.
+    fn stop_playing(&self, _id: ClientId) {}
 }
 
 /// The virtual camera and the capture-demand watch.

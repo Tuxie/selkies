@@ -95,7 +95,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/audio_decoder_worker_audit.ts", "unit", 120),
     suite("tools/audio_multistream_audit.ts", "unit", 120),
     suite("tools/opus_wasm_fallback_audit.ts", "unit", 120),
-    suite("tools/mic_worklet_rate_audit.ts", "unit", 120),
+    suite("tools/sound_worklet_rate_audit.ts", "unit", 120),
     suite("tools/pointer_lock_audit.ts", "unit", 120),
     suite("tools/app_commands_audit.ts", "unit", 120),
     suite("tools/session_token_audit.ts", "unit", 120),
@@ -880,6 +880,13 @@ pub static SUITES: &[Suite] = &[
     },
     Suite {
         path: "e2e/midi.spec.ts",
+        tier: "e2e",
+        timeout: 600,
+        selectors: &["websockets", "webtransport", "webrtc"],
+        name: None,
+    },
+    Suite {
+        path: "e2e/stereo_input.spec.ts",
         tier: "e2e",
         timeout: 600,
         selectors: &["websockets", "webtransport", "webrtc"],

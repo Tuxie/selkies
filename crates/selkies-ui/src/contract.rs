@@ -564,9 +564,10 @@ pub enum UiCommand {
         /// Sharing slot identifier.
         slot: String,
     },
-    /// Selects a client audio input or output device by host device identifier.
+    /// Selects a client audio input or output device by host device identifier, or `"disabled"` for
+    /// an input that is to have none.
     SelectAudioDevice {
-        /// Device direction (`"input"` or `"output"`).
+        /// Device direction (`"input"`, `"stereo"` for the stereo input, or `"output"`).
         kind: String,
         /// Host-reported device identifier.
         device_id: String,

@@ -70,6 +70,7 @@ use serde_json::{Value as Json, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::audio::StereoInput;
 use crate::display::capture::CommonFrames;
 use crate::input::authority::{Admission, Sender, admit};
 use crate::settings::{WEBRTC_ENCODER_CHOICES, settings, software_encoders, software_video_path};
@@ -81,7 +82,7 @@ use crate::webrtc::peer::{
     Uplink,
 };
 use crate::webrtc::relay::{MediaRelay, RelaySource};
-use crate::webrtc::uplink::{MicState, WebcamState};
+use crate::webrtc::uplink::{MicState, StereoState, WebcamState};
 use crate::ws::host::Tokens;
 use crate::ws::steer::ConnectionVerdict;
 
@@ -184,6 +185,10 @@ pub trait EngineHost: Send + Sync + 'static {
     }
     /// Bring the shared virtual microphone up before a microphone plays.
     async fn provision_virtual_mic(&self) {}
+    /// The session's stereo input, where it has one.
+    fn stereo_input(&self) -> Option<Arc<StereoInput>> {
+        None
+    }
     /// The capture-demand watch re-routes the devices.
     fn demand_sync(&self) {}
 }
@@ -267,6 +272,7 @@ pub struct PeerEntry {
     pub consumers: Vec<JoinHandle<()>>,
     pub queues: HashMap<ChannelKind, mpsc::Sender<Message>>,
     pub mic: Option<MicState>,
+    pub stereo: Option<StereoState>,
     pub webcam: Option<WebcamState>,
 }
 
@@ -875,6 +881,13 @@ impl RtcEngine {
         let microphone = mic_wanted.then(|| {
             codecs::microphone_preferences(&audio_table, audio_redundancy).unwrap_or_default()
         });
+        let stereo_input = host
+            .stereo_input()
+            .filter(|input| mic_wanted && input.offered());
+        let stereo = stereo_input.is_some().then(|| {
+            let bitrate = settings().audio_bitrate().trim().parse().unwrap_or(128_000);
+            (codecs::stereo_input_preferences(&audio_table), bitrate)
+        });
         let webcam = (display_id == "primary" && !crate::webcam::webcam_locked_off())
             .then(|| codecs::webcam_preferences(&codecs::video_codecs()));
         let format = StreamFormat {
@@ -919,6 +932,7 @@ impl RtcEngine {
             video_preferences: preferences,
             audio: graph.audio_relay.is_some(),
             microphone,
+            stereo,
             webcam,
             pace_bps,
             munge: Box::new(move |sdp| munge_sdp(&sdp, &format)),
@@ -989,6 +1003,7 @@ impl RtcEngine {
                 consumers,
                 queues,
                 mic: mic_wanted.then(MicState::default),
+                stereo: stereo_input.map(|input| StereoState::new(input, conn)),
                 webcam: (display_id == "primary" && !crate::webcam::webcam_locked_off())
                     .then(WebcamState::default),
             },
@@ -1084,6 +1099,9 @@ impl RtcEngine {
         entry.queues.clear();
         if let Some(mic) = entry.mic.take() {
             mic.stop();
+        }
+        if let Some(stereo) = entry.stereo.take() {
+            stereo.stop();
         }
         if let Some(webcam) = entry.webcam.take() {
             webcam.close(peer_id);

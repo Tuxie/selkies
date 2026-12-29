@@ -228,6 +228,12 @@ async fn a_viewer_sends_only_what_it_may() {
         .handle_binary(Bytes::from_static(&[0x06, 0, 0, 9]))
         .await;
     assert!(viewer.has("WEBCAM_DISABLED").await);
+    let _ = viewer
+        .conn
+        .handle_binary(Bytes::from_static(&[0x0A, 0, 1, 1]))
+        .await;
+    assert!(viewer.has("STEREO_INPUT_DISABLED").await);
+    assert!(rig.audio.played.lock().is_empty());
     viewer.clear().await;
     let _ = viewer
         .conn
@@ -6315,4 +6321,11 @@ async fn a_viewer_left_behind_that_stops_its_video_puts_the_host_back() {
     viewer.say("STOP_VIDEO").await;
     settle().await;
     assert!(!*rig.display.arranged.lock(), "nobody watches");
+}
+
+#[tokio::test]
+async fn a_page_is_told_of_no_stereo_input_where_there_is_none() {
+    let rig = Rig::new();
+    let payload = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
+    assert_eq!(payload["stereo_input_enabled"], json!({"value": false}));
 }

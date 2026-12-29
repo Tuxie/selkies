@@ -21,7 +21,9 @@ use pixelflux::{CaptureSettings, StreamInfo, StreamStats};
 use serde_json::{Map, Value as Json};
 use tokio::sync::broadcast;
 
-use crate::audio::{AudioDecodes, AudioEngine, AudioPacket, MicWrite, MicrophoneUplink};
+use crate::audio::{
+    AudioDecodes, AudioEngine, AudioPacket, MicWrite, MicrophoneUplink, StereoInput, StereoWrite,
+};
 use crate::capture::{DisplayCapture, FrameBatch};
 use crate::core::{DisplayId, PRIMARY_DISPLAY, Role};
 use crate::display::{Layouts, WaylandOutputs, wayland_output_id};
@@ -193,8 +195,8 @@ impl MicUplink for MicrophoneUplink {
     }
 }
 
-/// The audio engine, `Framing::Headered`, as the plane reads it.
-pub struct EngineAudio(pub Arc<AudioEngine>);
+/// The audio engine, `Framing::Headered`, and the stereo input, as the plane reads them.
+pub struct EngineAudio(pub Arc<AudioEngine>, pub Arc<StereoInput>);
 
 #[async_trait]
 impl Audio for EngineAudio {
@@ -246,6 +248,18 @@ impl Audio for EngineAudio {
 
     fn mic_uplink(&self, peer: &str) -> Box<dyn MicUplink> {
         Box::new(MicrophoneUplink::new(self.0.clone(), peer))
+    }
+
+    fn offers_stereo(&self) -> bool {
+        self.1.offered()
+    }
+
+    fn play(&self, id: ClientId, packet: &[u8]) -> StereoWrite {
+        self.1.write(id, packet)
+    }
+
+    fn stop_playing(&self, id: ClientId) {
+        self.1.leave(id);
     }
 }
 

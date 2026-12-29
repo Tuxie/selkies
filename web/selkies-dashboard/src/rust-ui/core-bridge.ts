@@ -318,6 +318,7 @@ export class CoreBridge {
       selected_input: s.selectedInputDeviceId,
       selected_output: s.selectedOutputDeviceId,
       error: s.audioDeviceError ?? '',
+      selected_stereo: s.selectedStereoDeviceId,
     });
     this.tell({ type: 'media_players', players: session.players.map(({ id, name }) => ({ id, label: name })) });
     this.tellPlayer(player);
@@ -717,7 +718,8 @@ export class CoreBridge {
       case 'copy_text': this.copy(stringOr(data) ?? ''); break;
       case 'diagnostics': this.handDiagnostics(stringOr(data) ?? ''); break;
       case 'select_audio_device':
-        session?.settings.selectAudioDevice(given.kind === 'input' ? 'input' : 'output', word('device_id'));
+        // The interface has no word for the system's own.
+        session?.settings.selectAudioDevice(given.kind === 'input' || given.kind === 'stereo' ? given.kind : 'output', word('device_id') || 'default');
         break;
       case 'machine': postToCore({ type: 'machineButton', value: data }); break;
       case 'copy_clipboard_secret': postToCore({ type: 'clipboardCopySecret' }); break;
@@ -933,7 +935,7 @@ export class CoreBridge {
   }
 
   /** Which list of audio devices is open. */
-  private openDevices: 'input' | 'output' | null = null;
+  private openDevices: 'input' | 'stereo' | 'output' | null = null;
 
   /**
    * Asks the browser for the audio devices as one of their lists is opened and
@@ -942,12 +944,12 @@ export class CoreBridge {
    * @param shows Whether the control of an id is there.
    */
   followDeviceLists(shows: (id: string) => boolean): void {
-    const open = (['input', 'output'] as const).find((kind) => shows(`set:audio_${kind}:`)) ?? null;
+    const open = (['input', 'stereo', 'output'] as const).find((kind) => shows(`set:audio_${kind}:`)) ?? null;
     if (open === this.openDevices) return;
     this.openDevices = open;
     const settings = this.session?.settings;
     if (!open || !settings) return;
-    const held = open === 'input' ? settings.audioInputDevices : settings.audioOutputDevices;
+    const held = open === 'output' ? settings.audioOutputDevices : settings.audioInputDevices;
     if (held.length === 0) settings.askForAudioOutputs();
   }
 

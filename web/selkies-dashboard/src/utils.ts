@@ -27,6 +27,7 @@ import { getRoutePrefix, getStorageAppName, isMobileClient, isMacDesktop, isDisp
 import { queryDisplayId, queryViewOnly, urlFragmentKeyword } from "../../selkies-web-core/lib/page-url.ts";
 import { hardwareKeyboard } from "../../selkies-web-core/lib/hardware-keyboard.ts";
 import type { ServerSettingEntry } from "../../selkies-web-core/lib/conditional-settings.ts";
+import { INPUT_DISABLED, STEREO_DEVICE_KEY, VOICE_DEVICE_KEY } from "../../selkies-web-core/lib/audio-inputs.ts";
 import { isRecord } from "../../selkies-web-core/lib/narrow.ts";
 import { screenScopedKey } from "../../selkies-web-core/lib/screen-scaling.ts";
 import { storeItem } from "../../selkies-web-core/lib/page-storage.ts";
@@ -150,7 +151,7 @@ let lastDisplays: readonly string[] = [];
 let printJobs: PrintJob[] = [];
 let lastEffectiveCursorState: boolean | null = null;
 let lastAudioRaw: boolean | null = null;
-const lastAudioDevices: { input: string | null; output: string | null } = { input: null, output: null };
+const lastAudioDevices: { input: string | null; output: string | null; stereo: string | null } = { input: null, output: null, stereo: null };
 if (typeof window !== 'undefined') {
   onCoreMessage((message) => {
     if (message.type === 'serverSettings') {
@@ -170,6 +171,7 @@ if (typeof window !== 'undefined') {
     } else if (message.type === 'audioDeviceSelected' && message.deviceId) {
       if (message.context === 'input') lastAudioDevices.input = String(message.deviceId);
       else if (message.context === 'output') lastAudioDevices.output = String(message.deviceId);
+      else if (message.context === 'stereo') lastAudioDevices.stereo = String(message.deviceId);
     } else if (message.type === 'printDocument' && typeof message.url === 'string') {
       printJobs = [...printJobs, { name: String(message.name), url: message.url }];
       window.dispatchEvent(new Event('printJobsChanged'));
@@ -220,8 +222,21 @@ export function getLastEffectiveCursorState(): boolean | null {
  * of the page; a remounted panel shows them again instead of pretending the
  * defaults are in use.
  */
-export function getLastAudioDevices(): { input: string | null; output: string | null } {
+export function getLastAudioDevices(): { input: string | null; output: string | null; stereo: string | null } {
   return lastAudioDevices;
+}
+
+/**
+ * The devices the sound inputs are to capture: this page's picks, or what an
+ * earlier page kept.
+ * @returns The microphone's and the stereo input's, `INPUT_DISABLED` for none.
+ */
+export function getAudioInputPicks(): { voice: string; stereo: string } {
+  const stored = (key: string): string | null => localStorage.getItem(getPrefixedKey(key));
+  return {
+    voice: lastAudioDevices.input ?? stored(VOICE_DEVICE_KEY) ?? 'default',
+    stereo: lastAudioDevices.stereo ?? stored(STEREO_DEVICE_KEY) ?? INPUT_DISABLED,
+  };
 }
 
 /**
@@ -348,6 +363,8 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.audioToggle = isSettingRenderable(s.audio_enabled);
   r.microphoneToggle = isSettingRenderable(s.microphone_enabled);
   r.audioInputDevice = r.microphoneToggle || s.microphone_enabled?.value === true;
+  // A second display's page does not send it.
+  r.stereoInputDevice = r.audioInputDevice && s.stereo_input_enabled?.value === true && !isSecondaryDisplay;
   r.webcamToggle = isSettingRenderable(s.webcam_enabled) && shown('ui_sidebar_show_webcam');
   r.webcamEncoder = isSettingRenderable(s.webcam_encoder) && r.webcamToggle && r.hostWebcam;
   r.gamepadToggle = isSettingRenderable(s.gamepad_enabled) && r.hostGamepads;

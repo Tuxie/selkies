@@ -101,6 +101,7 @@ const SECTIONS: &[Section] = &[
             "audio_redundancy_distance",
             "backpressure_queue_size",
             "microphone_enabled",
+            "stereo_input_enabled",
         ],
     },
     Section {

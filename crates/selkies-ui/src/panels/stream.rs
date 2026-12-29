@@ -12,6 +12,7 @@ use crate::contract::{SessionRole, UiCommand};
 use crate::icons::ui as icon;
 use crate::presets::QualityPreset;
 use crate::rules::RESOLUTIONS;
+use crate::state::INPUT_DISABLED;
 use crate::tree::{Act, Node, Prose, What, clean};
 
 /// The picture: presets, its format, and what it costs.
@@ -376,17 +377,27 @@ pub(super) fn audio(make: &Make<'_>) -> Vec<Node> {
     out
 }
 
-/// The pickers of the microphone and the speakers.
+/// The pickers of the microphone, the stereo input, and the speakers. A page's inputs may have no
+/// device.
 pub(super) fn devices(make: &Make<'_>) -> Vec<Node> {
     let held = &make.s.audio_devices;
     let default = make.words("audio.defaultDevice");
+    let disabled = make.words("sections.audio.inputDisabled");
     let picker = |kind: &str, name: &str, list: &[crate::state::AudioDeviceEntry], now: &str| {
         // One that was picked and is gone plays on the system's own until it is back.
         let picked = list.iter().find(|d| d.id == now);
+        let none = (make.s.device.browser && kind != "output").then(|| {
+            make.pick(
+                format!("set:audio_{kind}:{INPUT_DISABLED}"),
+                disabled.clone(),
+                now == INPUT_DISABLED,
+            )
+        });
+        let is_none = none.is_some() && now == INPUT_DISABLED;
         let own = make.pick(
             format!("set:audio_{kind}:"),
             default.clone(),
-            picked.is_none(),
+            picked.is_none() && !is_none,
         );
         let others = list.iter().map(|d| {
             make.pick(
@@ -395,8 +406,12 @@ pub(super) fn devices(make: &Make<'_>) -> Vec<Node> {
                 d.id == now,
             )
         });
-        let picks: Vec<Node> = std::iter::once(own).chain(others).collect();
-        let value = picked.map_or_else(|| default.clone(), |d| clean(&d.label));
+        let picks: Vec<Node> = none.into_iter().chain([own]).chain(others).collect();
+        let value = match picked {
+            Some(picked) => clean(&picked.label),
+            None if is_none => disabled.clone(),
+            None => default.clone(),
+        };
         make.list(
             &format!("list:audio_{kind}"),
             make.words(name),
@@ -416,6 +431,18 @@ pub(super) fn devices(make: &Make<'_>) -> Vec<Node> {
                 &held.inputs,
                 &held.selected_input,
             )
+            .with_icon(icon::MIC),
+        );
+    }
+    if make.s.has_stereo_input() && make.s.snapshot.role != SessionRole::Viewer {
+        out.push(
+            picker(
+                "stereo",
+                "sections.audio.stereoLabel",
+                &held.inputs,
+                &held.selected_stereo,
+            )
+            .with_hint(make.t.t("sections.audio.stereoDetails"))
             .with_icon(icon::MIC),
         );
     }
@@ -464,7 +491,12 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
                 .with_icon(mark)
                 .with_hint(make.t.t(hint_key))
                 .sharing(76.0);
-            // It can still be turned off.
+            // Either can still be turned off.
+            if id == "stream:microphone" && make.s.has_no_input() {
+                chip = chip
+                    .with_hint(make.t.t("buttons.microphoneNoInput"))
+                    .disabled_if(!on);
+            }
             if id == "stream:webcam" && !r.host_webcam {
                 chip = chip
                     .with_hint(make.t.t("buttons.webcamMissing"))

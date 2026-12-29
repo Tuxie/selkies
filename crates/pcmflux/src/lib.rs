@@ -18,7 +18,8 @@
 //! for a retransmit — and hands each frame to a delivery thread that runs the
 //! [`AudioSink`] off the audio path, so a slow or blocked consumer can never stall the
 //! PulseAudio pump. The playback path mirrors this in reverse: it decodes the Opus mic
-//! uplink and writes PCM into a virtual sink.
+//! uplink and writes PCM into a virtual sink. The stereo input takes a way of its own,
+//! straight into PipeWire's graph ([`StereoSource`]).
 //!
 //! The public API is [`AudioCapture`] and [`AudioPlayback`], configured by
 //! [`AudioCaptureSettings`] and [`AudioPlaybackSettings`] (whose `Default` is the
@@ -91,6 +92,8 @@ mod python;
     )
 )]
 mod red;
+#[cfg(all(feature = "pulse", unix))]
+mod stereo;
 #[cfg(all(feature = "pulse", windows))]
 mod wasapi;
 #[cfg(all(feature = "pulse", windows))]
@@ -99,6 +102,8 @@ pub use wasapi::microphone_endpoint;
 #[cfg(all(feature = "pulse", unix))]
 use pulse as sessions;
 pub use push::PushAudioEncoder;
+#[cfg(all(feature = "pulse", unix))]
+pub use stereo::{StereoPacket, StereoSource};
 #[cfg(all(feature = "pulse", windows))]
 use wasapi as sessions;
 
@@ -606,7 +611,7 @@ fn check_opus_sample_rate(rate: u32) -> Result<(), Error> {
 /// Mic-playback configuration, read once by `AudioPlayback::start`, so the playback
 /// thread owns an immutable copy for the run's lifetime. `Default` is the configuration
 /// the Python `AudioPlaybackSettings` starts with, matching the client mic wire: the
-/// `input` sink, S16LE mono at 24 kHz, a 40 ms sink buffer, and a queue bound of 96000
+/// `input` sink, S16LE mono at 48 kHz, a 40 ms sink buffer, and a queue bound of 192000
 /// bytes (about 2 s).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioPlaybackSettings {
@@ -629,10 +634,10 @@ impl Default for AudioPlaybackSettings {
     fn default() -> Self {
         AudioPlaybackSettings {
             device_name: Some("input".to_string()),
-            sample_rate: 24000,
+            sample_rate: 48000,
             channels: 1,
             latency_ms: 40,
-            max_buffer_bytes: 96000,
+            max_buffer_bytes: 192_000,
             debug_logging: false,
         }
     }
@@ -1295,6 +1300,45 @@ struct OpusDec {
 unsafe impl Send for OpusDec {}
 
 #[cfg(feature = "pulse")]
+impl OpusDec {
+    /// A decoder of one channel, or of two for more; `None` if creation fails.
+    fn new(sample_rate: u32, channels: i32) -> Option<Self> {
+        let mut err = 0;
+        let st = unsafe {
+            opusic_sys::opus_decoder_create(
+                sample_rate as i32,
+                if channels <= 1 { 1 } else { 2 },
+                &mut err,
+            )
+        };
+        (!st.is_null() && err == 0).then_some(OpusDec { st })
+    }
+
+    /// Forget the packets before, as another stream begins.
+    #[cfg(unix)]
+    fn reset(&mut self) {
+        unsafe { opusic_sys::opus_decoder_ctl(self.st, opusic_sys::OPUS_RESET_STATE) };
+    }
+
+    /// Decode one packet into interleaved floats and return its frames; `None` for one that is
+    /// undecodable or has more than `out` holds of the decoder's `channels`.
+    #[cfg(unix)]
+    fn decode_float(&mut self, packet: &[u8], out: &mut [f32], channels: usize) -> Option<usize> {
+        let frames = unsafe {
+            opusic_sys::opus_decode_float(
+                self.st,
+                packet.as_ptr(),
+                packet.len() as i32,
+                out.as_mut_ptr(),
+                (out.len() / channels) as i32,
+                0,
+            )
+        };
+        usize::try_from(frames).ok().filter(|frames| *frames > 0)
+    }
+}
+
+#[cfg(feature = "pulse")]
 impl Drop for OpusDec {
     fn drop(&mut self) {
         unsafe { opusic_sys::opus_decoder_destroy(self.st) }
@@ -1306,18 +1350,7 @@ impl OpusPlaybackDecoder {
     /// Create a mono/stereo Opus decoder for the mic uplink; `None` if creation
     /// fails. `channels <= 1` decodes as mono, otherwise stereo.
     fn new(sample_rate: u32, channels: i32) -> Option<Self> {
-        let mut err = 0;
-        let st = unsafe {
-            opusic_sys::opus_decoder_create(
-                sample_rate as i32,
-                if channels <= 1 { 1 } else { 2 },
-                &mut err,
-            )
-        };
-        if st.is_null() || err != 0 {
-            return None;
-        }
-        let dec = OpusDec { st };
+        let dec = OpusDec::new(sample_rate, channels)?;
         Some(OpusPlaybackDecoder {
             dec,
             channels: channels.max(1) as usize,

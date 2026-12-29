@@ -722,13 +722,13 @@ fn set_word(key: &str, word: &str, state: &mut UiState) -> Vec<UiCommand> {
                 .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
             state.set_resolution(size)
         }
-        "audio_input" | "audio_output" => {
+        "audio_input" | "audio_output" | "audio_stereo" => {
             let kind = key.trim_start_matches("audio_");
             let held = &mut state.audio_devices;
-            word.clone_into(if kind == "input" {
-                &mut held.selected_input
-            } else {
-                &mut held.selected_output
+            word.clone_into(match kind {
+                "input" => &mut held.selected_input,
+                "stereo" => &mut held.selected_stereo,
+                _ => &mut held.selected_output,
             });
             vec![UiCommand::SelectAudioDevice {
                 kind: kind.to_owned(),

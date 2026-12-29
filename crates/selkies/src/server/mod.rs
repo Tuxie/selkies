@@ -335,14 +335,16 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         None => compositor.clipboard(),
     };
     let late_clipboard = Arc::new(stack::LateClipboard::default());
+    let stereo = crate::audio::StereoInput::from_settings();
     let service = WsService::new(WsDeps {
         tokens: Arc::new(state.tokens.clone()),
         clipboard: late_clipboard.clone(),
         display: display(screens.clone()),
         captures: captures.clone(),
-        audio: Arc::new(wiring::EngineAudio(crate::audio::AudioEngine::new(
-            crate::audio::Framing::Headered,
-        ))),
+        audio: Arc::new(wiring::EngineAudio(
+            crate::audio::AudioEngine::new(crate::audio::Framing::Headered),
+            stereo.clone(),
+        )),
         webcam: Arc::new(wiring::SharedWebcam),
         stats: Arc::new(wiring::MonitorStats::default()),
         supervisor: transport_supervisor.clone(),
@@ -411,6 +413,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
             audio: Some(Arc::new(crate::audio::AudioEngine::new(
                 crate::audio::Framing::Raw,
             ))),
+            stereo: Some(stereo),
             webcam: Arc::new(wiring::SharedWebcam),
             stats: Arc::new(wiring::MonitorStats::default()),
             supervisor: transport_supervisor.clone(),

@@ -192,7 +192,7 @@ export function ToolboxMenu({ open, onOpenChange, side = "bottom", tooltipSide, 
         {streams.length > 0 && (
           <>
             {streams.map((stream) => {
-              const missing = stream.missing?.(r) ?? null;
+              const missing = stream.missing?.(d) ?? null;
               return <StreamSwitch key={stream.id} checked={stream.on(d)} onToggle={() => stream.toggle(d)} label={t(stream.label)} missing={missing && t(missing)}><stream.icon /></StreamSwitch>;
             })}
             <MenuSeparator />

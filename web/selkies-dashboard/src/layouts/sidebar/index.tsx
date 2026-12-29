@@ -220,7 +220,7 @@ export default function SidebarLayout() {
         {actions.streams.length > 0 && (
           <div className="sidebar-action-buttons">
             {actions.streams.map((stream) => {
-              const missing = stream.missing?.(d.renderable) ?? null;
+              const missing = stream.missing?.(d) ?? null;
               return (
                 <Tile key={stream.id} active={stream.on(d)} disabled={missing !== null} label={t(missing ?? (stream.input ? "topMenu.gamepadInput" : stream.label))} title={t(missing ?? (stream.on(d) ? stream.disable : stream.enable))} onClick={() => stream.toggle(d)}>
                   <stream.icon />

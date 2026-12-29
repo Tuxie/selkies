@@ -6,7 +6,7 @@
 
 //! The sound-server control plane and the pcmflux data planes both transports share.
 //!
-//! Three parts, each in its own file:
+//! Four parts, each in its own file:
 //!
 //! - [`AudioControl`] (`control.rs`, `pulse.rs`): the few one-shot control operations around
 //!   the pcmflux data planes. Make sure the null sink whose monitor the server captures exists,
@@ -32,6 +32,8 @@
 //!   the virtual microphone through the control plane and playing the client's Opus packets into
 //!   the `input` sink through `pcmflux::AudioPlayback` (`write`, or `write_red` for the RED
 //!   framing of the WebRTC uplink).
+//! - [`StereoInput`] (`stereo.rs`): the client's stereo input, in Opus or as plain samples,
+//!   straight into a PipeWire source of its own (`pcmflux::StereoSource`), beside the microphone.
 //!
 //! The capture sink is created with the session's channel count in the speaker positions pcmflux
 //! opens a surround capture with (`SURROUND_SINK_MAPS`), so the sound server has nothing to remix
@@ -40,7 +42,8 @@
 //!
 //! On Windows the engine and the microphone run on pcmflux's WASAPI backend, which opens the
 //! endpoints itself: `control_win.rs` answers for the sound server's control plane that does not
-//! exist there, and `microphone_win.rs` plays into the endpoint the settings name.
+//! exist there, `microphone_win.rs` plays into the endpoint the settings name, and
+//! `stereo_win.rs` refuses the stereo input, which only PipeWire carries.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
@@ -51,6 +54,8 @@ mod engine;
 mod microphone;
 #[cfg(target_os = "linux")]
 mod pulse;
+#[cfg_attr(windows, path = "stereo_win.rs")]
+mod stereo;
 
 use pcmflux::AudioCaptureSettings;
 
@@ -66,6 +71,7 @@ pub use engine::{
 pub use microphone::{MicWrite, MicrophoneUplink, microphone_playback_settings};
 #[cfg(target_os = "linux")]
 pub use pulse::PulseBackend;
+pub use stereo::{StereoInput, StereoWrite};
 
 /// The sink whose monitor the server captures when `audio_device_name` names none.
 pub const DEFAULT_CAPTURE_SINK: &str = "output";
@@ -158,6 +164,17 @@ pub fn opus_capture_settings(
 #[cfg(test)]
 pub(crate) fn install_test_settings() {
     crate::settings::install(crate::settings::Settings::parse(&[], &|_| None));
+}
+
+/// Tell a page in its settings where the session can have no stereo input: `stereo_input_enabled`
+/// is false, whatever the setting says.
+pub fn tell_stereo_input(payload: &mut serde_json::Map<String, serde_json::Value>, offered: bool) {
+    if !offered {
+        payload.insert(
+            "stereo_input_enabled".into(),
+            serde_json::json!({"value": false}),
+        );
+    }
 }
 
 #[cfg(test)]

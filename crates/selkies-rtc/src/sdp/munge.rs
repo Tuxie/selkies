@@ -273,26 +273,47 @@ pub fn munge_sdp(sdp: &str, format: &StreamFormat) -> String {
         *section = rewritten;
     }
     text = parts.concat();
+    text = shorten_stereo_input(&text);
     if text.to_ascii_lowercase().contains("opus/") {
         // A 2.5 ms frame advertises 3; pcmflux keeps the real frame.
         let ptime = (format.opus_frame_ms + 0.5) as i64;
         let line = format!("a=ptime:{ptime}");
-        if !text.contains(&line) {
+        let sent = sections(&text)
+            .into_iter()
+            .find(|s| s.starts_with("m=audio"));
+        if sent.is_some_and(|section| !section.contains(&line)) {
             // a=ptime is media-level: in the audio section, not after the video sprop lines,
             // and an audio-less offer skips it.
             let mut parts = sections(&text);
             if let Some(audio) = parts.iter_mut().find(|s| s.starts_with("m=audio")) {
-                let mut lines: Vec<&str> = audio.split("\r\n").collect();
-                let owned: Vec<String> = {
-                    lines.insert(1, &line);
-                    lines.iter().map(|l| (*l).to_owned()).collect()
-                };
-                *audio = owned.join("\r\n");
+                insert_line(audio, &line);
             }
             text = parts.concat();
         }
     }
     munge_video_bandwidth(&text, format.webcam_max_kbps)
+}
+
+/// Put `line` behind a section's `m=` line.
+fn insert_line(section: &mut String, line: &str) {
+    let mut lines: Vec<&str> = section.split("\r\n").collect();
+    lines.insert(1, line);
+    *section = lines.join("\r\n");
+}
+
+/// Ask for packets of 10 ms, the shortest a browser sends, on the section of the stereo input:
+/// the audio one this side only receives that asks for two channels.
+fn shorten_stereo_input(sdp: &str) -> String {
+    let mut parts = sections(sdp);
+    for section in &mut parts {
+        if section.starts_with("m=audio")
+            && section.contains("a=recvonly")
+            && section.contains("stereo=1")
+        {
+            insert_line(section, "a=ptime:10");
+        }
+    }
+    parts.concat()
 }
 
 fn rewrite_sps_pps(section: &str) -> String {

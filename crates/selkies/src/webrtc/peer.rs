@@ -93,6 +93,7 @@ impl ChannelKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Uplink {
     Microphone,
+    Stereo,
     Webcam,
 }
 
@@ -129,6 +130,9 @@ pub struct PeerSpec {
     pub audio: bool,
     /// A receive-only audio section for the microphone, its preferences, none to use the table.
     pub microphone: Option<Vec<Codec>>,
+    /// A receive-only audio section for the stereo input behind the microphone's, its preferences
+    /// and the bitrate it asks the page to encode at.
+    pub stereo: Option<(Vec<Codec>, u32)>,
     /// A receive-only video section for the camera, its preferences.
     pub webcam: Option<Vec<Codec>>,
     /// The pacer's encoder rate, `None` to send without pacing (`webrtc_pacer` off).
@@ -395,6 +399,7 @@ enum Track {
     Video,
     Audio,
     Microphone,
+    Stereo,
     Webcam,
 }
 
@@ -403,20 +408,14 @@ enum Track {
 /// checked against no extensions first, which keeps a malformed one from teaching the router an
 /// SSRC, then read with its own track's: the microphone's section carries no abs-send-time, which
 /// the webcam's receive estimate needs.
-fn parse_uplink(
+fn parse_uplink<'a>(
     router: &mut RtpRouter<Track>,
     data: &Bytes,
-    microphone: Option<&HeaderExtensionsMap>,
-    webcam: Option<&HeaderExtensionsMap>,
+    extensions: impl Fn(Track) -> Option<&'a HeaderExtensionsMap>,
 ) -> Option<(Track, RtpPacket)> {
     let header = RtpPacket::parse(data, &HeaderExtensionsMap::default()).ok()?;
     let track = router.route_rtp(&header)?;
-    let map = match track {
-        Track::Microphone => microphone?,
-        Track::Webcam => webcam?,
-        _ => return None,
-    };
-    Some((track, RtpPacket::parse(data, map).ok()?))
+    Some((track, RtpPacket::parse(data, extensions(track)?).ok()?))
 }
 
 /// The step a peer's padding is written in.
@@ -480,11 +479,13 @@ struct Media {
     video_index: usize,
     audio_index: Option<usize>,
     mic_index: Option<usize>,
+    stereo_index: Option<usize>,
     webcam_index: Option<usize>,
     video: RtpSender,
     audio: Option<RtpSender>,
     reseat: Reseat,
     microphone: Option<RtpReceiver>,
+    stereo: Option<RtpReceiver>,
     webcam: Option<RtpReceiver>,
     router: RtpRouter<Track>,
     twcc_rx: TwccReceiver,
@@ -555,6 +556,21 @@ impl Peer {
             session.set_codec_preferences(index, preferences);
             index
         });
+        let stereo_index = spec.stereo.map(|(preferences, bitrate)| {
+            let index = session.add_transceiver(MediaKind::Audio, Direction::RecvOnly);
+            session.set_codec_preferences(index, preferences);
+            let bitrate = bitrate.to_string();
+            session.ask_parameters(
+                index,
+                &[
+                    ("minptime", "10"),
+                    ("useinbandfec", "0"),
+                    ("stereo", "1"),
+                    ("maxaveragebitrate", &bitrate),
+                ],
+            );
+            index
+        });
         let webcam_index = spec.webcam.map(|preferences| {
             let index = session.add_transceiver(MediaKind::Video, Direction::RecvOnly);
             session.set_codec_preferences(index, preferences);
@@ -605,11 +621,13 @@ impl Peer {
             video_index,
             audio_index,
             mic_index,
+            stereo_index,
             webcam_index,
             video,
             audio,
             reseat: Reseat::default(),
             microphone: mic_index.map(|_| RtpReceiver::new("audio")),
+            stereo: stereo_index.map(|_| RtpReceiver::new("audio").prompt()),
             webcam: webcam_index.map(|_| RtpReceiver::new("video")),
             router: RtpRouter::new(),
             twcc_rx: TwccReceiver::new(),
@@ -1042,11 +1060,12 @@ impl Media {
                 }
             }
             Command::UplinkEnabled(uplink, enabled) => {
-                let receiver = match uplink {
-                    Uplink::Microphone => self.microphone.as_mut(),
-                    Uplink::Webcam => self.webcam.as_mut(),
+                let track = match uplink {
+                    Uplink::Microphone => Track::Microphone,
+                    Uplink::Stereo => Track::Stereo,
+                    Uplink::Webcam => Track::Webcam,
                 };
-                if let Some(receiver) = receiver {
+                if let Some(receiver) = self.receiver(track) {
                     receiver.set_enabled(enabled);
                 }
             }
@@ -1226,6 +1245,7 @@ impl Media {
         }
         let uplinks = [
             (self.mic_index, Track::Microphone),
+            (self.stereo_index, Track::Stereo),
             (self.webcam_index, Track::Webcam),
         ];
         for (index, track) in uplinks {
@@ -1242,6 +1262,7 @@ impl Media {
             }
             let receiver = match track {
                 Track::Microphone => self.microphone.as_mut(),
+                Track::Stereo => self.stereo.as_mut(),
                 _ => self.webcam.as_mut(),
             };
             let Some(receiver) = receiver else { continue };
@@ -1426,12 +1447,7 @@ impl Media {
                         }
                     }
                     for track in to.receivers {
-                        let receiver = match track {
-                            Track::Microphone => self.microphone.as_mut(),
-                            Track::Webcam => self.webcam.as_mut(),
-                            _ => None,
-                        };
-                        if let Some(receiver) = receiver {
+                        if let Some(receiver) = self.receiver(track) {
                             receiver.handle_rtcp(packet, now);
                         }
                     }
@@ -1446,19 +1462,21 @@ impl Media {
     }
 
     fn on_uplink_rtp(&mut self, data: Bytes, arrived: Instant, now: f64) {
-        let maps = (
-            self.microphone
-                .as_ref()
-                .map(|r| r.header_extensions().clone()),
-            self.webcam.as_ref().map(|r| r.header_extensions().clone()),
-        );
-        let Some((track, packet)) =
-            parse_uplink(&mut self.router, &data, maps.0.as_ref(), maps.1.as_ref())
-        else {
+        let extensions = |track| {
+            let receiver = match track {
+                Track::Microphone => self.microphone.as_ref(),
+                Track::Stereo => self.stereo.as_ref(),
+                Track::Webcam => self.webcam.as_ref(),
+                _ => None,
+            };
+            receiver.map(RtpReceiver::header_extensions)
+        };
+        let Some((track, packet)) = parse_uplink(&mut self.router, &data, extensions) else {
             return;
         };
         let (receiver, uplink) = match track {
             Track::Microphone => (self.microphone.as_mut(), Uplink::Microphone),
+            Track::Stereo => (self.stereo.as_mut(), Uplink::Stereo),
             Track::Webcam => (self.webcam.as_mut(), Uplink::Webcam),
             _ => return,
         };
@@ -1471,6 +1489,7 @@ impl Media {
             let (_, pt, mime) = self.unlisted.swap_remove(at);
             let name = match uplink {
                 Uplink::Microphone => "microphone",
+                Uplink::Stereo => "stereo input",
                 Uplink::Webcam => "webcam",
             };
             info!(target: "webrtc", "Peer {}: the page sends its {name} as {mime} under payload type {pt}, which its answer does not list; it is received as offered.", self.peer_id);
@@ -1483,12 +1502,26 @@ impl Media {
         self.flush_receiver_rtcp();
     }
 
+    /// The receiver of an uplink's track; `None` for a track that is sent, or not offered.
+    fn receiver(&mut self, track: Track) -> Option<&mut RtpReceiver> {
+        match track {
+            Track::Microphone => self.microphone.as_mut(),
+            Track::Stereo => self.stereo.as_mut(),
+            Track::Webcam => self.webcam.as_mut(),
+            Track::Video | Track::Audio => None,
+        }
+    }
+
+    /// The receivers of the uplinks offered.
+    fn receivers(&mut self) -> impl Iterator<Item = &mut RtpReceiver> {
+        [&mut self.microphone, &mut self.stereo, &mut self.webcam]
+            .into_iter()
+            .flatten()
+    }
+
     fn flush_receiver_rtcp(&mut self) {
         let mut out: Vec<Vec<u8>> = Vec::new();
-        if let Some(receiver) = self.microphone.as_mut() {
-            out.extend(receiver.take_rtcp());
-        }
-        if let Some(receiver) = self.webcam.as_mut() {
+        for receiver in self.receivers() {
             out.extend(receiver.take_rtcp());
         }
         let now = clock::monotonic();
@@ -1511,10 +1544,7 @@ impl Media {
         }
         if self.dtls_connected {
             let mut compounds = Vec::new();
-            for receiver in [self.microphone.as_mut(), self.webcam.as_mut()]
-                .into_iter()
-                .flatten()
-            {
+            for receiver in self.receivers() {
                 compounds.extend(receiver.rtcp_report(now));
             }
             for compound in compounds {
@@ -1753,8 +1783,12 @@ mod tests {
             None,
             "the microphone's section negotiated no abs-send-time"
         );
-        let (track, packet) =
-            parse_uplink(&mut router, &wire, Some(&microphone), Some(&webcam)).unwrap();
+        let extensions = |track| match track {
+            Track::Microphone => Some(&microphone),
+            Track::Webcam => Some(&webcam),
+            _ => None,
+        };
+        let (track, packet) = parse_uplink(&mut router, &wire, extensions).unwrap();
         assert_eq!(track, Track::Webcam);
         assert_eq!(
             packet.extensions.abs_send_time,
@@ -1762,17 +1796,10 @@ mod tests {
             "a webcam packet keeps the abs-send-time its receive estimate reads"
         );
         let voice = Bytes::from(RtpPacket::new(111, 1, 960, 0x1111).serialize(&microphone));
-        let (track, _) =
-            parse_uplink(&mut router, &voice, Some(&microphone), Some(&webcam)).unwrap();
+        let (track, _) = parse_uplink(&mut router, &voice, extensions).unwrap();
         assert_eq!(track, Track::Microphone);
         assert!(
-            parse_uplink(
-                &mut router,
-                &wire.slice(..6),
-                Some(&microphone),
-                Some(&webcam)
-            )
-            .is_none(),
+            parse_uplink(&mut router, &wire.slice(..6), extensions).is_none(),
             "a truncated packet is routed nowhere"
         );
     }

@@ -112,6 +112,7 @@ const loadPipeline: unknown = vm.runInThisContext(`(function (AudioContext, Audi
   let playbackLowLatency = false, playbackChannels = 2;
   const wantsLowLatencyAudio = () => false, playbackContextOptions = () => ({}), playbackFitsSettings = () => true, audioReserveMs = () => 10;
   const wireDecoderToWorklet = () => {}, wireSocketToDecoder = () => {}, startAudioDecoder = () => { audioDecoderWorker = new Worker(''); };
+  const stereoInput = { on: () => false }, voiceInput = stereoInput;
   const WORKLET_END_MS = ${literal(core, 'WORKLET_END_MS')};
   const AUDIO_STARVED_CEILING_MS = ${literal(core, 'AUDIO_STARVED_CEILING_MS')};
   ${declaration(core, 'setAudioSessionType')}

@@ -1126,8 +1126,9 @@ impl WebRtcService {
     /// The settings a page is greeted with, in what `display` streams with in place of the boot
     /// values, `second_screen` and `ui_sidebar_show_apps` as effective availability, so dashboards
     /// never offer a second display the server would refuse nor an apps panel whose every button
-    /// would fail, `gamepads_available` and `webcam_available` where the host has none, and
-    /// `machine_trouble` where the display is another machine's whose picture is away.
+    /// would fail, `gamepads_available` and `webcam_available` where the host has none, no
+    /// `stereo_input_enabled` where the session can have none, and `machine_trouble` where the
+    /// display is another machine's whose picture is away.
     pub fn server_settings_payload(&self, display: &str) -> Json {
         let mut payload = settings().client_payload();
         let live: Map<String, Json> = {
@@ -1155,6 +1156,8 @@ impl WebRtcService {
             payload.insert("gamepads_available".into(), json!({"value": false}));
         }
         crate::webcam::tell_host_camera(&mut payload, crate::webcam::host_has_camera());
+        let stereo = self.deps.stereo.as_ref();
+        crate::audio::tell_stereo_input(&mut payload, stereo.is_some_and(|s| s.offered()));
         if self.input().is_some_and(|i| !i.apps_available())
             && let Some(Json::Object(entry)) = payload.get_mut("ui_sidebar_show_apps")
             && entry.get("value") == Some(&Json::Bool(true))
@@ -2448,6 +2451,10 @@ impl EngineHost for WebRtcService {
             .ensure_virtual_microphone(Some(device.as_str()).filter(|d| !d.is_empty()), capturing)
             .await;
         *slot = Some((control, index, owned));
+    }
+
+    fn stereo_input(&self) -> Option<Arc<crate::audio::StereoInput>> {
+        self.deps.stereo.clone()
     }
 
     fn demand_sync(&self) {

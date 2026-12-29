@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::contract::{TransportKind, UiCommand};
 use crate::settings::{ConditionalContext, DPI_STOPS, ServerSettingState};
-use crate::state::UiState;
+use crate::state::{INPUT_DISABLED, UiState};
 
 /// The frame rates the slider stops at.
 const FRAME_RATES: &[u32] = &[
@@ -346,8 +346,13 @@ impl UiState {
             && match key {
                 "audio_codec" => self.picks_sound(),
                 BUFFER => self.picks_sound() && self.buffer().0.len() > 1,
-                // It is asked of a browser.
-                "audio_low_latency_hint" => device.browser && self.picks_sound(),
+                // It is asked of a browser, which takes none for the element that plays WebRTC's
+                // sound.
+                "audio_low_latency_hint" => {
+                    device.browser
+                        && self.snapshot.transport != TransportKind::WebRtc
+                        && !self.is_secondary_display
+                }
                 "transport" => self.allows("enable_dual_mode") && self.device.modes.len() > 1,
                 "webcam_encoder" => {
                     self.snapshot.transport != TransportKind::WebRtc && device.webcam
@@ -444,6 +449,21 @@ impl UiState {
             }
         };
         carried && !self.is_secondary_display
+    }
+
+    /// Whether a page may hand the session a stereo input beside the microphone.
+    pub fn has_stereo_input(&self) -> bool {
+        self.device.browser
+            && !self.is_secondary_display
+            && self.renderable().microphone_toggle
+            && self.settings.policy_flag("stereo_input_enabled", false)
+    }
+
+    /// Whether neither input of sound has a device that could be turned on.
+    pub fn has_no_input(&self) -> bool {
+        let held = &self.audio_devices;
+        held.selected_input == INPUT_DISABLED
+            && (held.selected_stereo == INPUT_DISABLED || !self.has_stereo_input())
     }
 
     /// Whether the sound is asked for as it is, which takes the same bitrate always.

@@ -25,6 +25,7 @@ import { useDashboard } from "@/state/dashboard";
 import { RESOLUTION_PRESETS, WEBCAM_ENCODER_OPTIONS, canPlayEncoder, displayLabel, framerateLabel } from "@/state/settings";
 import { useSettings } from "@/state/settings-context";
 import { setHideOnBlur, useHideOnBlur } from "@/state/hide-on-blur";
+import { INPUT_DISABLED } from "../../../selkies-web-core/lib/audio-inputs.ts";
 import { t, tl } from "@/i18n";
 
 /** Enlarges a native range on coarse pointers, where a finger is the thumb. */
@@ -215,16 +216,27 @@ export function AudioDeviceSettings() {
   const deviceOptions = (devices: typeof s.audioInputDevices, selected: string) => {
     const options = devices.map((device) => ({ value: device.deviceId, label: device.label }));
     // The pick the core holds, listed even before the devices are enumerated.
-    if (!options.some((option) => option.value === selected)) options.unshift({ value: selected, label: t('audio.defaultDevice') });
+    if (selected !== INPUT_DISABLED && !options.some((option) => option.value === selected)) options.unshift({ value: selected, label: t('audio.defaultDevice') });
     return options;
   };
+  // Neither input has to be on where the other may be.
+  const inputOptions = (selected: string) => [
+    { value: INPUT_DISABLED, label: t('sections.audio.inputDisabled') },
+    ...deviceOptions(s.audioInputDevices, selected),
+  ];
   return (
     <>
       {s.audioDeviceError && <p role="alert" className="text-xs text-destructive">{s.audioDeviceError}</p>}
       {s.show.audioInputDevice && (
         <Field htmlFor="audioInputSelect" label={tl('sections.audio.inputLabel')}>
           <NativeSelect id="audioInputSelect" value={s.selectedInputDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}
-            onValueChange={(id) => s.selectAudioDevice("input", id)} options={deviceOptions(s.audioInputDevices, s.selectedInputDeviceId)} />
+            onValueChange={(id) => s.selectAudioDevice("input", id)} options={inputOptions(s.selectedInputDeviceId)} />
+        </Field>
+      )}
+      {s.show.stereoInputDevice && (
+        <Field htmlFor="audioStereoSelect" label={tl('sections.audio.stereoLabel')} title={t('sections.audio.stereoDetails')}>
+          <NativeSelect id="audioStereoSelect" title={t('sections.audio.stereoDetails')} value={s.selectedStereoDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}
+            onValueChange={(id) => s.selectAudioDevice("stereo", id)} options={inputOptions(s.selectedStereoDeviceId)} />
         </Field>
       )}
       {s.isOutputSelectionSupported ? (

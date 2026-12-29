@@ -13,10 +13,12 @@
  * the decode worker opens the codec for the stream's layout, plays each
  * packet's PCM in order with the server's quiet mark behind a decode still in
  * flight, and puts a surround packet's channels where the mapping table says;
- * that the microphone worker asks for what the WebCodecs path asks for, gathers
- * the worklet's render quanta into 20 ms frames, and sends each as a 0x02 frame;
+ * that the sound inputs' worker asks for what the WebCodecs path asks for, gathers
+ * the worklet's render quanta into the format's packets, sends each of the
+ * microphone as a 0x02 frame and each of the stereo input behind its header, and
+ * goes quiet with a microphone that is silent;
  * and that both load a codec whose request failed again, under another address
- * each time and after a longer wait, until they have it, are told to stop, or
+ * each time and after a longer wait, until they have it or
  * have tried `OPUS_RETRIES` times, but never once per packet, and that a new
  * connection starts the decoder's tries over.
  *
@@ -27,9 +29,10 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { voiceBitrate } from '../../web/selkies-web-core/lib/audio-inputs.ts';
 import { fields } from '../../web/selkies-web-core/lib/narrow.ts';
 import { OPUS_RETRIES } from '../../web/selkies-web-core/lib/opus-module.ts';
-import { CORE, post, readSource, startWorker, workerSource, type WorkerScope } from './core_source.ts';
+import { CORE, SOUND_INPUT, post, readSource, startWorker, workerSource, type WorkerScope } from './core_source.ts';
 
 let passed = 0;
 let failed = 0;
@@ -114,6 +117,15 @@ const near = (got: number[], want: number[]): boolean =>
 const tick = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, 20); });
 const text = readSource(CORE);
 const decoderSource = workerSource(text, 'audioDecoderWorkerCode');
+const soundSource = workerSource(readSource(SOUND_INPUT), 'soundWorkerCode');
+/** The microphone's format beside sound at the default bitrate. */
+const VOICE = { codec: 'opus', bitrate: voiceBitrate(128000), frames: 480, least: 0 };
+/** Waits until a worker has posted anything, 5 s at the most. */
+async function answered(posted: unknown[]): Promise<void> {
+  for (const until = Date.now() + 5000; !posted.length && Date.now() < until;) await new Promise((resolve) => { setImmediate(resolve); });
+}
+/** How many messages of a type a worker posted. */
+const count = (posted: Record<string, unknown>[], type: string): number => posted.filter((m) => m.type === type).length;
 
 // The decode worker over the stand-in: stereo, then 5.1.
 {
@@ -180,7 +192,6 @@ const decoderSource = workerSource(text, 'audioDecoderWorkerCode');
   const waits: number[] = [];
   let during = (): void => {};
   Object.assign(globalThis, { setTimeout: (done: () => void, ms: number) => { waits.push(ms); during(); return wait(done, 0); } });
-  const count = (posted: Record<string, unknown>[], type: string): number => posted.filter((m) => m.type === type).length;
   const packets = async (scope: WorkerScope): Promise<void> => {
     for (let i = 0; i < 50; i++) await message(scope, { type: 'decode', data: { opusBuffer: new Uint8Array([0x10, 1]).buffer } });
   };
@@ -217,52 +228,60 @@ const decoderSource = workerSource(text, 'audioDecoderWorkerCode');
   check('and keeps to the module it has', await late.madeBy(2) === 2 && waits.length === 2, await late.madeBy(2));
 
   const spoken = absent('spoken');
-  const mic = start(workerSource(text, 'micEncodeWorkerCode'), 'mic-encode-worker.js');
+  const mic = start(soundSource, 'sound-worker.js');
   waits.length = 0;
   during = () => { spoken.arrive(); };
-  await message(mic.scope, { type: 'init', opusUrl: spoken.url });
-  check('and so has the microphone worker', count(mic.posted, 'ready') === 1 && count(mic.posted, 'error') === 0 && waits.length === 1, mic.posted);
-
-  const stopped = start(workerSource(text, 'micEncodeWorkerCode'), 'mic-encode-worker.js');
-  waits.length = 0;
-  during = () => { message(stopped.scope, { type: 'stop' }); };
-  await message(stopped.scope, { type: 'init', opusUrl: absent('stopped').url });
-  check('one told to stop tries no more', waits.length === 1, waits);
+  await message(mic.scope, { type: 'init', stereo: false, opusUrl: spoken.url });
+  await message(mic.scope, { type: 'format', format: VOICE });
+  await answered(mic.posted);
+  check('and so has the worker of the sound inputs', count(mic.posted, 'wasm') === 1 && count(mic.posted, 'error') === 0 && waits.length === 1, mic.posted);
   Object.assign(globalThis, { setTimeout: wait });
 }
 
-// The microphone worker over the stand-in.
-{
-  const url = stubUrl('encode');
+check('the microphone has a quarter of the bitrate of the sound, between 32 and 96 kbit/s',
+      [64000, 128000, 256000, 510000].map(voiceBitrate).join() === '32000,32000,64000,96000', [64000, 128000, 256000, 510000].map(voiceBitrate));
+
+// The sound inputs' worker over the stand-in, as either.
+for (const stereo of [false, true]) {
+  const name = stereo ? 'the stereo input' : 'the microphone';
+  const channels = stereo ? 2 : 1;
+  const url = stubUrl(stereo ? 'encode-stereo' : 'encode');
   const stub = await stubOf(url);
-  const { scope, posted } = start(workerSource(text, 'micEncodeWorkerCode'), 'mic-encode-worker.js');
+  const { scope, posted } = start(soundSource, 'sound-worker.js');
   const wire: number[][] = [];
-  await message(scope, { type: 'init', opusUrl: url });
-  message(scope, { type: 'wirePort', port: { postMessage: (buf: ArrayBuffer) => wire.push(Array.from(new Uint8Array(buf))) } });
-  // Fifteen render quanta of 128 samples: four 20 ms frames at 24 kHz.
-  let n = 0;
-  for (let q = 0; q < 15; q++) {
-    const s = new Int16Array(128);
-    for (let i = 0; i < 128; i++) s[i] = n++;
-    message(scope, { type: 'pcm', buffer: s.buffer });
-  }
+  const line: { onmessage: ((event: { data: Float32Array }) => void) | null } = { onmessage: null };
+  message(scope, { type: 'init', stereo, opusUrl: url });
+  message(scope, { type: 'format', format: { ...VOICE, least: 240 } });
+  message(scope, { type: 'samples', line });
+  message(scope, { type: 'wire', line: { postMessage: (buf: ArrayBuffer) => wire.push(Array.from(new Uint8Array(buf))) } });
+  await answered(posted);
+  const feed = (blocks: number, sample: (i: number) => number): void => {
+    for (let q = 0; q < blocks; q++) line.onmessage?.({ data: Float32Array.from({ length: 128 * channels }, (_, i) => sample(q * 128 * channels + i)) });
+  };
+  // Fifteen render quanta of 128 frames: four packets of 480.
+  feed(15, (i) => (i + 1) / 32767);
   const enc = stub.made()[0];
   const frames = enc.frames ?? [];
-  const contiguous = frames.flat().every((v, i) => v === i);
-  message(scope, { type: 'stop' });
-  message(scope, { type: 'pcm', buffer: new Int16Array(480).buffer });
   const opts = enc.o;
-  check('the encoder is asked for what WebCodecs is: 24 kHz mono, restricted low delay, the mic bitrate, 20 ms',
-        opts.sampleRate === 24000 && opts.channels === 1 && opts.application === 2051 && opts.frameSize === 480
-        && typeof opts.bitrate === 'number' && Number.isInteger(opts.bitrate) && opts.bitrate > 0, opts);
-  check('the worker says it is ready on WASM',
-        posted.some((m) => m.type === 'ready' && m.wasm === true && Object.keys(m).length === 2), posted);
-  check('fifteen render quanta become four whole 20 ms frames, in order',
-        JSON.stringify(frames.map((f) => f.length)) === JSON.stringify([480, 480, 480, 480]) && contiguous,
+  check(`${name}'s encoder is asked for what WebCodecs is: 48 kHz, restricted low delay, the format's bitrate and packet`,
+        opts.sampleRate === 48000 && opts.channels === channels && opts.application === 2051 && opts.frameSize === 480 && opts.bitrate === VOICE.bitrate, opts);
+  check('the worker says it is on WASM', count(posted, 'wasm') === 1 && posted.length === 1, posted);
+  check('fifteen render quanta become four whole packets, in order',
+        JSON.stringify(frames.map((f) => f.length)) === JSON.stringify(Array(4).fill(480 * channels)) && frames.flat().every((v, i) => Math.abs(v - (i + 1)) <= 1),
         frames.map((f) => f.length));
-  check('each goes out as a 0x02 frame around its packet',
-        JSON.stringify(wire) === JSON.stringify([1, 2, 3, 4].map((k) => [0x02, 0xfc, k])), wire);
-  check('stopping frees the encoder and sends nothing after', !!enc.freed && wire.length === 4, !!enc.freed);
+  if (!stereo) {
+    check('each goes out as a 0x02 frame around its packet', JSON.stringify(wire) === JSON.stringify([1, 2, 3, 4].map((k) => [0x02, 0xfc, k])), wire);
+    feed(1000, () => 0);
+    const quiet = wire.length;
+    feed(100, () => 0);
+    check('a microphone that stays silent stops sending', quiet > 4 && wire.length === quiet && quiet < 4 + 170, quiet);
+    feed(8, () => 0.5);
+    check('and is heard at once when it is not', wire.length >= quiet + 2, wire.length - quiet);
+  } else {
+    const places = wire.map((m) => new DataView(Uint8Array.from(m).buffer).getUint32(7, true));
+    check('each goes out as 0x0A behind its header, the first marked, each at its place',
+          wire.every((m, k) => m[0] === 0x0A && m[1] === 1 && m[2] === (k ? 0 : 1) && m.length === 13) && JSON.stringify(places) === '[0,480,960,1440]', wire);
+  }
 }
 
 console.log(`[opus-wasm-fallback] ${passed} passed, ${failed} failed`);

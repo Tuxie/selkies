@@ -450,6 +450,7 @@ export type WasmEvent =
       selected_output: string;
       /** Why the browser gave none, or empty. */
       error: string;
+      selected_stereo: string;
     }
   | {
       type: 'restore_prefs';

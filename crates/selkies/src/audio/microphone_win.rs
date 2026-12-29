@@ -31,11 +31,11 @@ use super::AudioEngine;
 use crate::settings::settings;
 
 /// The playback the microphone packets go into: the default render endpoint, for an uplink to name
-/// another, at the 24 kHz mono the client's encoder produces, buffered 40 ms.
+/// another, at the 48 kHz mono the client's encoder produces, buffered 40 ms.
 pub fn microphone_playback_settings() -> AudioPlaybackSettings {
     AudioPlaybackSettings {
         device_name: None,
-        sample_rate: 24000,
+        sample_rate: 48000,
         channels: 1,
         latency_ms: 40,
         ..AudioPlaybackSettings::default()
@@ -225,7 +225,7 @@ mod tests {
     fn the_playback_settings_follow_the_configured_device() {
         install_test_settings();
         let s = microphone_playback_settings();
-        assert_eq!((s.sample_rate, s.channels, s.latency_ms), (24000, 1, 40));
+        assert_eq!((s.sample_rate, s.channels, s.latency_ms), (48000, 1, 40));
         assert!(s.validate().is_ok());
     }
 

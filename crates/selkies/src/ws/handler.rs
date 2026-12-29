@@ -67,7 +67,7 @@ use serde_json::{Map, Value as Json, json};
 use tokio::task::JoinHandle;
 use tokio_websockets::Message;
 
-use crate::audio::{AudioDecodes, MicWrite};
+use crate::audio::{AudioDecodes, MicWrite, StereoWrite};
 use crate::core::PRIMARY_DISPLAY;
 use crate::http::access::{Access, Routes};
 use crate::http::auth::{Principal, handshake_session_token, query_param};
@@ -85,7 +85,8 @@ use crate::ws::host::MicUplink;
 use crate::ws::link::MAX_UINT16_FRAME_ID;
 use crate::ws::now;
 use crate::ws::protocol::{
-    ClientSettings, OPCODE_GZIP, OPCODE_MIC, OPCODE_WEBCAM, WEBCAM_HEADER_LEN, inflate_gz_bounded,
+    ClientSettings, OPCODE_GZIP, OPCODE_MIC, OPCODE_STEREO, OPCODE_WEBCAM, WEBCAM_HEADER_LEN,
+    inflate_gz_bounded,
 };
 use crate::ws::server::{
     MAX_RECENT_CLIENTS, RECONNECT_DEBOUNCE_MS, VIEWER_RESUME_MIN_INTERVAL_S, WsService,
@@ -468,6 +469,7 @@ pub(crate) struct Connection {
     mic: Option<Box<dyn MicUplink>>,
     mic_disabled_sent: bool,
     webcam_disabled_sent: bool,
+    stereo_disabled_sent: bool,
     start_audio_task: Option<JoinHandle<()>>,
     initial_audio_task: Option<JoinHandle<()>>,
     registered: bool,
@@ -498,6 +500,7 @@ impl Connection {
             mic: None,
             mic_disabled_sent: false,
             webcam_disabled_sent: false,
+            stereo_disabled_sent: false,
             start_audio_task: None,
             initial_audio_task: None,
             registered: false,
@@ -712,6 +715,7 @@ impl Connection {
             },
             OPCODE_MIC => self.handle_mic(&data[1..]).await,
             OPCODE_WEBCAM => self.handle_webcam(data).await,
+            OPCODE_STEREO => self.handle_stereo(&data[1..]),
             _ => {}
         }
         Flow::Continue(())
@@ -736,6 +740,19 @@ impl Connection {
             self.mic_disabled_sent = true;
             info!(target: "ws", "Microphone is disabled/errored. Sending MICROPHONE_DISABLED to client.");
             self.client.reply(Frame::text("MICROPHONE_DISABLED"));
+        }
+    }
+
+    /// `0x0A`: one block of the stereo input, for whoever may speak into the
+    /// microphone.
+    fn handle_stereo(&mut self, packet: &[u8]) {
+        let sender = self.service.input_sender(&self.client);
+        let taken = may_feed_microphone(&sender, settings().enable_collab().on)
+            && self.service.deps.audio.play(self.client.id, packet) == StereoWrite::Taken;
+        if !taken && !self.stereo_disabled_sent {
+            self.stereo_disabled_sent = true;
+            info!(target: "ws", "No stereo input for client {}.", self.client.remote);
+            self.client.reply(Frame::text("STEREO_INPUT_DISABLED"));
         }
     }
 
@@ -1840,6 +1857,7 @@ impl Connection {
         if let Some(mut mic) = self.mic.take() {
             mic.close().await;
         }
+        service.deps.audio.stop_playing(self.client.id);
         // A display still owned by a socket that left waits out its grace, which ends all of this
         // where nobody comes back, whichever page went last.
         let nobody = {

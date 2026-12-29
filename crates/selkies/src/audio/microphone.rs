@@ -34,12 +34,12 @@ use crate::settings::settings;
 /// How long a failed virtual microphone provisioning waits before the next packet retries it.
 const SETUP_RETRY: Duration = Duration::from_secs(5);
 
-/// The playback the microphone packets go into: the `input` sink at the 24 kHz mono the client's
-/// encoder produces (its worklet brings any capture rate to 24 kHz), buffered 40 ms.
+/// The playback the microphone packets go into: the `input` sink at the 48 kHz mono the client's
+/// encoder produces, buffered 40 ms.
 pub fn microphone_playback_settings() -> AudioPlaybackSettings {
     AudioPlaybackSettings {
         device_name: Some(super::VIRTUAL_MIC_SINK.to_string()),
-        sample_rate: 24000,
+        sample_rate: 48000,
         channels: 1,
         latency_ms: 40,
         ..AudioPlaybackSettings::default()
@@ -247,7 +247,7 @@ mod tests {
     fn the_playback_runs_at_the_rate_the_client_encodes() {
         let s = microphone_playback_settings();
         assert_eq!(s.device_name.as_deref(), Some("input"));
-        assert_eq!((s.sample_rate, s.channels, s.latency_ms), (24000, 1, 40));
+        assert_eq!((s.sample_rate, s.channels, s.latency_ms), (48000, 1, 40));
         assert!(s.validate().is_ok());
     }
 

@@ -13,7 +13,7 @@
 // recorded from the server's PulseAudio/PipeWire source is checked for that
 // tone (a Goertzel detector against the signal's RMS), not merely for a
 // source that exists; with WebCodecs audio taken away the WebSocket uplink
-// encodes on libopus in WASM, and where the engine refuses a 24 kHz context
+// encodes on libopus in WASM, and where the engine refuses a 48 kHz context
 // for the stream (Firefox before 148) it captures at its own rate and
 // resamples, and either way must carry the tone alike, as it must where the
 // first request for libopus failed. The operator lock
@@ -54,13 +54,15 @@ const MIC_JS = `
   });
 `;
 
-// A context that refuses a stream at another rate, as Firefox before 148
-// does the 24 kHz one the client first asks for.
+// Contexts of an engine at 44.1 kHz that refuse a stream at another rate, as
+// Firefox before 148 does.
 const FIXED_RATE_JS = `
 (() => {
+  const own = 44100;
+  window.AudioContext = class extends AudioContext { constructor(options) { super({ sampleRate: own, ...options }); } };
   const create = AudioContext.prototype.createMediaStreamSource;
   AudioContext.prototype.createMediaStreamSource = function (stream) {
-    if (this.sampleRate === 24000) {
+    if (this.sampleRate !== own) {
       throw new DOMException('Connecting AudioNodes from AudioContexts with different sample-rate is currently not supported.', 'NotSupportedError');
     }
     return create.call(this, stream);
@@ -160,7 +162,7 @@ async function transportBlock(host: Host, res: Checks, mode: string, wasm: boole
             await toggle(page, true);
             res.check('microphone reports active', await waitStatus(page, true), JSON.stringify(await statuses(page)));
             const aboutMic = (): string[] => said.filter((t) => t.includes('icrophone')).slice(0, 3);
-            if (fixedRate) res.check("the capture fell back on the engine's rate and resamples", said.some((t) => t.includes('resampled to 24 kHz')), aboutMic());
+            if (fixedRate) res.check("the capture fell back on the engine's rate and resamples", said.some((t) => t.includes('captured at 44100 Hz and resampled')), aboutMic());
             if (wasm) {
                 const fellBack = (): boolean => said.some((t) => t.includes('Microphone encodes Opus on libopus in WASM'));
                 for (const until = Date.now() + 10_000; !fellBack() && Date.now() < until;) await sleep(100);

@@ -27,7 +27,7 @@
 
 /**
  * The WebRTC streaming core: one bundled peer connection carrying the video
- * and audio the server encodes, the webcam and microphone uplinks on sendonly
+ * and audio the server encodes, the webcam, microphone, and stereo input uplinks on sendonly
  * transceivers, and a data channel for everything else.
  *
  * Client to server on the data channel, as text: `SETTINGS,{json}` (the
@@ -110,6 +110,7 @@ import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { createAgents } from './lib/agents.ts';
 import { createMidi } from './lib/midi.ts';
+import { INPUT_DISABLED, STEREO_DEVICE_KEY, VOICE_DEVICE_KEY, stereoFailure, voiceBitrate } from './lib/audio-inputs.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, videoPacketsReceived, rememberCcStart, forgetCcStart, selectedDisplayId, rememberSelectedDisplay, isDisplayId } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
@@ -553,7 +554,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let pipelinesToggledByUser = new Set();
 	/** Whether this peer connection's first server_settings payload has been applied. */
 	let startPolicyApplied = false;
-	let isMicrophoneActive = false;
+	/** Whether each sound input is on, and a count of what was asked of it, so that an outcome come too late changes nothing. */
+	const soundInputs = { voice: { active: false, asked: 0 }, stereo: { active: false, asked: 0 } };
 	let isWebcamActive = false;
 	let webcamBusy = false;
 	/** Set when a capture the server asked for was refused, so a session whose user said no is
@@ -2304,31 +2306,61 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			type: 'sidebarButtonStatusUpdate',
 			video: isVideoPipelineActive,
 			audio: isAudioPipelineActive,
-			microphone: isMicrophoneActive,
+			microphone: soundInputs.voice.active,
 			webcam: isWebcamActive,
 			gamepad: isGamepadEnabled,
-			midi: midi.held()
+			midi: midi.held(),
+			stereoInput: soundInputs.stereo.active
 		};
 		console.log('Posting sidebarButtonStatusUpdate:', updatePayload);
 		window.postMessage(updatePayload, window.location.origin);
 	}
 
 	/**
-	 * Starts or stops the microphone uplink and reports the outcome to the sidebar.
+	 * Starts or stops a sound input, the microphone or the stereo input, a source
+	 * of the session beside it, and reports the outcome to the sidebar. It stays
+	 * off where the user picked no device for it. A microphone picked on an
+	 * earlier page gives way to the default one where it is gone.
 	 *
+	 * @param kind Which.
 	 * @param on The state asked for.
-	 * @param [askedByServer] The session asked rather than the user, so a refusal latches.
+	 * @param [askedBy] Who asked: the user, who is told of a stereo input's failure,
+	 *   or the session, whose refusal latches.
 	 */
-	function setMicrophone(on: boolean, askedByServer: boolean = false): void {
-		webrtc!.setMicrophone(on, preferredInputDeviceId).then((started: boolean | null | undefined): void => {
-			isMicrophoneActive = on && started === true;
+	function setSoundInput(kind: 'voice' | 'stereo', on: boolean, askedBy: 'user' | 'session' | null = null): void {
+		if (!webrtc) return;
+		const connection = webrtc;
+		const stereo = kind === 'stereo';
+		const input = soundInputs[kind];
+		const picked = stereo ? getStringParam(STEREO_DEVICE_KEY, INPUT_DISABLED)! : preferredInputDeviceId ?? getStringParam(VOICE_DEVICE_KEY, 'default')!;
+		const offered = !stereo || (storageDisplayId === 'primary' && !isSharedMode && lastServerSettings?.stereo_input_enabled?.value === true);
+		const start = on && offered && picked !== INPUT_DISABLED;
+		const mine = ++input.asked;
+		const set = (device: string): Promise<boolean | null> => (stereo ? connection.setStereoInput(start, device) : connection.setMicrophone(start, device));
+		const settle = (active: boolean): void => {
+			input.active = active;
+			if (active) tuneSoundInputs();
 			postSidebarButtonUpdate();
+		};
+		set(picked).catch((e: unknown): Promise<boolean | null> => {
+			if (!start || stereo || preferredInputDeviceId || picked === 'default' || errorName(e) !== 'OverconstrainedError') throw e;
+			return set('default');
+		}).then((done: boolean | null): void => {
+			if (mine !== input.asked) return;
+			if (start && !done) console.warn(`The ${kind} input could not be started.`);
+			settle(start && done === true);
 		}).catch((e: unknown): void => {
-			console.error('Microphone toggle failed:', e);
-			isMicrophoneActive = false;
-			if (on && askedByServer && isCaptureRefusal(e)) micDemandRefused = true;
-			postSidebarButtonUpdate();
+			if (mine !== input.asked) return;
+			console.error(`The ${kind} input failed:`, e);
+			settle(false);
+			if (askedBy === 'session' && isCaptureRefusal(e)) micDemandRefused = true;
+			if (askedBy === 'user' && stereo) alert(`Stereo input error: ${stereoFailure(e)}`);
 		});
+	}
+
+	/** Has the sound inputs coded at the bitrates that go with the session's sound. */
+	function tuneSoundInputs(): void {
+		webrtc?.setSoundBitrates(voiceBitrate(audioBitRate), audioBitRate).catch((e: unknown): void => console.warn('The bitrates of the sound inputs stay:', e));
 	}
 
 	/**
@@ -2592,7 +2624,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				if (message.pipeline === 'microphone' && webrtc && typeof webrtc.setMicrophone === 'function') {
 					pipelinesToggledByUser.add('microphone');
 					micDemandRefused = false;
-					setMicrophone(!!message.enabled);
+					setSoundInput('voice', !!message.enabled);
+					setSoundInput('stereo', !!message.enabled, 'user');
 				} else if (message.pipeline === 'video' && isSharedMode) {
 					console.log("Shared mode: Video pipelineControl blocked.");
 					break;
@@ -2693,16 +2726,16 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					preferredOutputDeviceId = message.deviceId;
 					void applyOutputDevice();
 				} else if (message.context === 'input' && message.deviceId) {
+					const on = soundInputs.voice.active || soundInputs.stereo.active;
 					preferredInputDeviceId = message.deviceId;
-					if (isMicrophoneActive && webrtc && typeof webrtc.setMicrophone === 'function') {
-						webrtc.setMicrophone(false).then((): Promise<boolean | null | undefined> =>
-							webrtc!.setMicrophone(true, preferredInputDeviceId)
-						).catch((e: unknown): void => {
-							console.error('Microphone device switch failed:', e);
-							isMicrophoneActive = false;
-							postSidebarButtonUpdate();
-						});
-					}
+					setStringParam(VOICE_DEVICE_KEY, message.deviceId);
+					setSoundInput('voice', false);
+					if (on) setSoundInput('voice', true);
+				} else if (message.context === 'stereo' && message.deviceId) {
+					const on = soundInputs.voice.active || soundInputs.stereo.active;
+					setStringParam(STEREO_DEVICE_KEY, message.deviceId);
+					setSoundInput('stereo', false);
+					setSoundInput('stereo', on, 'user');
 				}
 				break;
 			case 'requestFullscreen':
@@ -2863,6 +2896,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			audioBitRate = Number.parseInt(String(settings.audio_bitrate));
 			webrtc!.sendDataChannelMessage(`ab,${audioBitRate}`);
 			storeInt('audio_bitrate', audioBitRate);
+			tuneSoundInputs();
 		}
 		if (settings.encoder !== undefined) {
 			// The pipeline restart rides the passthrough; tracked here for the decode path.
@@ -3744,7 +3778,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				agents.disconnected();
 				void releaseWakeLock();
 				webrtc?.close();
-			}, { peak: peakPlayed, busy: (): boolean => isMicrophoneActive || fileUploader.busy() });
+			}, { peak: peakPlayed, busy: (): boolean => soundInputs.voice.active || fileUploader.busy() });
 			// WebKit's Linux ports ask for no still tiles over WebRTC: a refresh's draws there hold a change's clear back.
 			if (!isSkiaWebKit(navigator.userAgent, navigator.platform)) webrtc.onstill = (data: ArrayBuffer): void => stillOverlay.receive(data);
 			webrtc.ondatachannelclose = (): void => {
@@ -3889,7 +3923,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			signaling.onshowalert = (msg: string, verdict: boolean): void => {
 				fatalConnectionHalt = true;
 				if (verdict && storedDisplay !== null && storageDisplayId === storedDisplay && !queryDisplay) rememberSelectedDisplay('primary');
-				setMicrophone(false);
+				setSoundInput('voice', false);
+				setSoundInput('stereo', false);
 				stopWebcamCapture();
 				midi.close();
 				void releaseWakeLock();
@@ -4145,10 +4180,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			 * stops re-requesting a size the server cannot produce.
 			 */
 			webrtc.onccrate = (kbps: number): void => rememberCcStart(storageDisplayId, kbps);
-			webrtc.onmicrophoneended = (): void => setMicrophone(false);
-			webrtc.onuplinkwithheld = (device: 'microphone' | 'webcam'): void => {
+			webrtc.onmicrophoneended = (): void => setSoundInput('voice', false);
+			webrtc.onstereoended = (): void => setSoundInput('stereo', false);
+			webrtc.onuplinkwithheld = (device: 'microphone' | 'stereo' | 'webcam'): void => {
 				if (device === 'webcam') stopWebcamCapture();
-				else setMicrophone(false);
+				else if (device === 'stereo') setSoundInput('stereo', false);
+				else setSoundInput('voice', false);
 			};
 			webrtc.onprintdocument = (doc: PrintDocument): void => {
 				// A second display page is the same browser as the primary one.
@@ -4283,8 +4320,8 @@ perms = parsed;
 						else if (!webcamDemandRefused) void startWebcamCapture(true);
 					} else if (subject === 'microphone' && !pipelinesToggledByUser.has('microphone')
 						&& webrtc && typeof webrtc.setMicrophone === 'function') {
-						if (wanted !== '1') setMicrophone(false);
-						else if (!micDemandRefused) setMicrophone(true, true);
+						if (wanted !== '1') setSoundInput('voice', false);
+						else if (!micDemandRefused) setSoundInput('voice', true, 'session');
 					}
 				} else if (action.startsWith('resolution,')) {
 					const dims = action.slice('resolution,'.length).split('x');
@@ -4351,8 +4388,9 @@ perms = parsed;
 					sidebarChanged = true;
 				}
 				if (untouched('microphone') && !startsOn('microphone_on_demand', false) && startsOn('microphone_on_start', false)
-					&& !lockedOff('microphone_enabled') && !isMicrophoneActive && webrtc && typeof webrtc.setMicrophone === 'function') {
-					setMicrophone(true);
+					&& !lockedOff('microphone_enabled') && !soundInputs.voice.active && webrtc && typeof webrtc.setMicrophone === 'function') {
+					setSoundInput('voice', true);
+					setSoundInput('stereo', true);
 				}
 				if (untouched('webcam') && !startsOn('webcam_on_demand', false) && startsOn('webcam_on_start', false)
 					&& !lockedOff('webcam_enabled')) {

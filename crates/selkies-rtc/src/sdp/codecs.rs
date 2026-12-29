@@ -11,9 +11,10 @@
 //! Baseline, and High 4:4:4 Predictive, so a full color session negotiates natively), VP8,
 //! VP9, AV1, and H.265, each with an RTX companion, and FlexFEC draft-03 last. A surround
 //! session puts Chromium's `multiopus` ahead of the stereo codecs (`with_multiopus`). A
-//! section only the browser encodes for (the webcam, the microphone) takes payload types
-//! of its own (`receive_only_payload_types`), since one payload type with two sets of
-//! parameters in a BUNDLE group is a collision Chromium logs.
+//! section only the browser encodes for (the webcam, the microphone, the stereo input)
+//! takes payload types of its own (`receive_only_payload_types`, `own_payload_types`),
+//! since one payload type with two sets of parameters in a BUNDLE group is a collision
+//! Chromium logs.
 //!
 //! `find_common_codecs` and `find_common_header_extensions` read a remote description
 //! against the table; `filter_preferred_codecs` applies `setCodecPreferences`; and
@@ -327,6 +328,34 @@ pub fn receive_only_payload_types(
     HashMap::from([(MediaKind::Audio, audio_map), (MediaKind::Video, video_map)])
 }
 
+/// The payload types of one receive-only section: those `mapping` has for its kind, or where a
+/// section before it holds one of them (`taken`), others that no section holds, since each
+/// section may ask for another format of the same codec.
+pub fn own_payload_types(
+    offered: &[Codec],
+    mapping: &HashMap<u8, u8>,
+    receive_only: &HashMap<MediaKind, HashMap<u8, u8>>,
+    taken: &[u8],
+) -> HashMap<u8, u8> {
+    let mapped = |c: &Codec| mapping.get(&c.payload_type).copied();
+    if !offered
+        .iter()
+        .filter_map(mapped)
+        .any(|pt| taken.contains(&pt))
+    {
+        return mapping.clone();
+    }
+    let held: HashSet<u8> = receive_only
+        .values()
+        .flat_map(|kind| kind.iter().flat_map(|(shared, own)| [*shared, *own]))
+        .chain(taken.iter().copied())
+        .collect();
+    let free = UNASSIGNED_PAYLOAD_TYPES
+        .rev()
+        .filter(|pt| !held.contains(pt));
+    offered.iter().map(|c| c.payload_type).zip(free).collect()
+}
+
 /// `codec` under the payload types `mapping` gives, the one an RTX or RED codec names
 /// with it.
 pub fn with_payload_types(codec: &Codec, mapping: &HashMap<u8, u8>) -> Codec {
@@ -539,6 +568,14 @@ pub fn microphone_preferences(table: &[Codec], audio_redundancy: bool) -> Option
         .cloned()
         .collect();
     (!wanted.is_empty() && wanted.len() < caps.len()).then_some(wanted)
+}
+
+/// The stereo input section's preferences: Opus alone, as its sink decodes nothing else.
+pub fn stereo_input_preferences(table: &[Codec]) -> Vec<Codec> {
+    capabilities_of(table)
+        .into_iter()
+        .filter(|c| c.mime_type.eq_ignore_ascii_case("audio/opus"))
+        .collect()
 }
 
 /// The webcam section's preferences: the codecs its sink takes undecoded, and RTX.

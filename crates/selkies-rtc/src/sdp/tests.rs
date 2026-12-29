@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use super::codecs::{
     MediaKind, capabilities, codec_preferences, microphone_preferences, mime_for_encoder,
-    webcam_preferences,
+    stereo_input_preferences, webcam_preferences,
 };
 use super::munge::{StreamFormat, munge_sdp};
 use super::{
@@ -964,4 +964,38 @@ fn a_space_after_a_parameters_semicolon_is_not_its_name() {
             ("useinbandfec".to_owned(), Some("1".to_owned())),
         ]
     );
+}
+
+/// The stereo input's section beside the microphone's has formats of its own under payload types no
+/// other section of the bundle names, since its Opus asks for other parameters.
+#[test]
+fn the_stereo_input_has_a_section_and_payload_types_of_its_own() {
+    let mut session = Session::new(false, 2);
+    for kind in [MediaKind::Video, MediaKind::Audio] {
+        session.add_transceiver(kind, Direction::SendRecv);
+    }
+    session.add_transceiver(MediaKind::Audio, Direction::RecvOnly);
+    let stereo = session.add_transceiver(MediaKind::Audio, Direction::RecvOnly);
+    let wanted = stereo_input_preferences(&session.table(MediaKind::Audio));
+    session.set_codec_preferences(stereo, wanted);
+    session.ask_parameters(stereo, &[("stereo", "1"), ("maxaveragebitrate", "192000")]);
+    session.add_transceiver(MediaKind::Video, Direction::RecvOnly);
+    let offer = session.create_offer(&transport()).expect("an offer");
+    let mut configured = format("h264enc", false, false);
+    configured.opus_frame_ms = 20.0;
+    let munged = munge_sdp(&offer, &configured);
+    let description = SessionDescription::parse(&munged).expect("the offer parses");
+    let own = &description.media[stereo];
+    assert_eq!(own.codecs.len(), 1, "{:?}", own.codecs);
+    assert_eq!(own.codecs[0].mime_type.to_lowercase(), "audio/opus");
+    let line = own.codecs[0].payload_type;
+    for (index, media) in description.media.iter().enumerate() {
+        let shared = index != stereo && media.codecs.iter().any(|c| c.payload_type == line);
+        assert!(!shared, "section {index} names {line} as well");
+    }
+    let texts: Vec<&str> = munged.split("m=audio").skip(1).collect();
+    assert!(texts[2].contains("stereo=1;maxaveragebitrate=192000"));
+    assert!(texts[2].contains("a=ptime:10"), "{}", texts[2]);
+    assert!(texts[0].contains("a=ptime:20"), "{}", texts[0]);
+    assert!(!texts[1].contains("maxaveragebitrate=192000") && !texts[1].contains("a=ptime"));
 }

@@ -51,7 +51,7 @@ import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettin
     KEYBOARD_KEYS_ONLY_SPEC, IME_PREEDIT_SPEC, IME_PREEDIT_MODES, MAC_OPTION_AS_ALT_SPEC,
     type SettingSpec } from "../../../selkies-web-core/lib/conditional-settings.ts";
 import { getPrefixedKey, computeRenderableSettings, getLastServerSettings,
-    getLastEffectiveCursorState, getLastAudioRaw, getLastAudioDevices, isSecondaryDisplay, onCoreMessage, serverSettingsOf, storeItem, type ServerSetting, type ServerSettings } from "@/utils";
+    getLastEffectiveCursorState, getLastAudioRaw, getAudioInputPicks, getLastAudioDevices, isSecondaryDisplay, onCoreMessage, serverSettingsOf, storeItem, type ServerSetting, type ServerSettings } from "@/utils";
 import { t } from "@/i18n";
 import { storedChoice } from "../../../selkies-web-core/lib/held-settings.ts";
 import { numberOr, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
@@ -501,7 +501,8 @@ export function useStreamSettings() {
 
     const [audioInputDevices, setAudioInputDevices] = useState<AudioDevice[]>([]);
     const [audioOutputDevices, setAudioOutputDevices] = useState<AudioDevice[]>([]);
-    const [selectedInputDeviceId, setSelectedInputDeviceId] = useState(() => getLastAudioDevices().input ?? 'default');
+    const [selectedInputDeviceId, setSelectedInputDeviceId] = useState(() => getAudioInputPicks().voice);
+    const [selectedStereoDeviceId, setSelectedStereoDeviceId] = useState(() => getAudioInputPicks().stereo);
     const [selectedOutputDeviceId, setSelectedOutputDeviceId] = useState(() => getLastAudioDevices().output ?? 'default');
     const [isOutputSelectionSupported, setIsOutputSelectionSupported] = useState(false);
     const [audioDeviceError, setAudioDeviceError] = useState<string | null>(null);
@@ -539,6 +540,7 @@ export function useStreamSettings() {
         if (message.type === "audioDeviceSelected" && message.deviceId) {
             if (message.context === "input") setSelectedInputDeviceId(String(message.deviceId));
             else if (message.context === "output") setSelectedOutputDeviceId(String(message.deviceId));
+            else if (message.context === "stereo") setSelectedStereoDeviceId(String(message.deviceId));
         }
     }), [setHidpiEnabled]);
 
@@ -691,8 +693,18 @@ export function useStreamSettings() {
             setIsOutputSelectionSupported(supportsSinkId);
             try {
                 if (ask || !microphoneUnheard) {
-                    const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-                    tempStream.getTracks().forEach(track => track.stop());
+                    // WebKit refuses the request while the page's audio session is for
+                    // playback alone.
+                    const session = navigator.audioSession;
+                    const type = session?.type;
+                    if (session) session.type = 'play-and-record';
+                    try {
+                        // An echo cancellation would disturb a capture that is on.
+                        const tempStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false } });
+                        tempStream.getTracks().forEach(track => track.stop());
+                    } finally {
+                        if (session && type) session.type = type;
+                    }
                 }
                 const outputs = showAudioDevices(await navigator.mediaDevices.enumerateDevices(), supportsSinkId);
                 setAudioOutputsUnnamed(!ask && microphoneUnheard && !audioOff && supportsSinkId && outputs.length === 0);
@@ -711,8 +723,9 @@ export function useStreamSettings() {
     }, [isWebrtc, microphoneUnheard, audioOff, showAudioDevices]);
     const askForAudioOutputs = useCallback(() => ensureAudioDevices(true), [ensureAudioDevices]);
 
-    const selectAudioDevice = (context: "input" | "output", deviceId: string) => {
+    const selectAudioDevice = (context: "input" | "output" | "stereo", deviceId: string) => {
         if (context === "input") setSelectedInputDeviceId(deviceId);
+        else if (context === "stereo") setSelectedStereoDeviceId(deviceId);
         else setSelectedOutputDeviceId(deviceId);
         window.postMessage({ type: 'audioDeviceSelected', context, deviceId }, window.location.origin);
     };
@@ -938,8 +951,9 @@ export function useStreamSettings() {
         audioBitrate: renderable.audioBitrate || pcmBitrateKbps !== null,
         audioCodec: renderable.audioCodec && audioCodecChoices.length > 1 && picksAudioFormat,
         audioBufferSize: audioBufferChoices.length > 1 && picksAudioFormat,
-        audioLowLatencyHint: renderable.audioLowLatencyHint && picksAudioFormat,
+        audioLowLatencyHint: renderable.audioLowLatencyHint && !isWebrtc && !isSecondaryDisplay,
         audioInputDevice: renderable.audioInputDevice,
+        stereoInputDevice: renderable.stereoInputDevice,
         hidpi: !isSecondaryDisplay && renderable.hidpi,
         forceAligned: !isSecondaryDisplay && renderable.forceAlignedResolution,
         uiScaling: !isSecondaryDisplay && renderable.uiScaling,
@@ -1010,7 +1024,7 @@ export function useStreamSettings() {
         audioCodec, audioCodecChoices, setAudioCodec: (value: string) => storeAndPost('audio_codec', value, setAudioCodecChoice),
         audioBufferSize, audioBufferChoices, setAudioBufferSize,
         audioLowLatencyHint, toggleAudioLowLatencyHint: () => writeConditional(AUDIO_LOW_LATENCY_HINT_SPEC, !audioLowLatencyHint, setAudioLowLatencyHint, { persist: true }),
-        audioInputDevices, audioOutputDevices, selectedInputDeviceId, selectedOutputDeviceId, isOutputSelectionSupported,
+        audioInputDevices, audioOutputDevices, selectedInputDeviceId, selectedStereoDeviceId, selectedOutputDeviceId, isOutputSelectionSupported,
         audioDeviceError, isLoadingAudioDevices, ensureAudioDevices, relistAudioDevices, audioOutputsUnnamed, askForAudioOutputs, selectAudioDevice,
         antiAliasing, toggleAntiAliasing,
         useBrowserCursors: effectiveCursor !== null ? effectiveCursor : useBrowserCursors,

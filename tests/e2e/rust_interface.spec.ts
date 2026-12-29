@@ -193,7 +193,7 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
             const hint = '.selkies-ui-words [data-id="set:audio_low_latency_hint"]';
             res.check('and the switch shows it', await until(async () => (await page.locator(hint).getAttribute('aria-checked')) === 'true'));
         } else {
-            res.check('over WebRTC the sound has no other form', await shows(page, 'set:audio_volume') && !(await find(page, 'set:audio_codec:pcm')));
+            res.check('over WebRTC the sound has no other form', await shows(page, 'set:audio_volume') && !(await find(page, 'set:audio_codec:pcm')) && !(await find(page, 'set:audio_low_latency_hint')));
         }
         if (engine === 'chromium') {
             const midi = page.locator('.selkies-ui-words [data-id="tool:stream:midi"]');
@@ -209,6 +209,19 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         res.check('opening the list of microphones does', await until(async () => await ev<number>(page, 'window.__asked') === 1));
         await page.keyboard.press('Escape');
         await shows(page, 'set:audio_input:', true);
+        await press(page, 'list:audio_input');
+        await press(page, 'set:audio_input:disabled');
+        res.check('the microphone can have no device', await until(async () => await stored(page, 'audio_input_device') === 'disabled'));
+        const button = page.locator('.selkies-ui-words [data-id="stream:microphone"]');
+        res.check('which leaves nothing to turn on', await until(async () => await button.isDisabled()));
+        if (await shows(page, 'list:audio_stereo')) {
+            await press(page, 'list:audio_stereo');
+            await press(page, 'set:audio_stereo:');
+            res.check('the stereo input takes one of its own', await until(async () => await stored(page, 'stereo_input_device') === 'default'));
+            res.check('and is there to turn on', await until(async () => await button.isEnabled()));
+        } else {
+            res.skip('the stereo input', 'the session has no PipeWire 1.4 or later');
+        }
         await press(page, 'tab:1');
         await press(page, 'set:hide_on_blur');
         res.check('a switch of the page\'s own is stored', (await stored(page, 'hide_on_blur')) === 'true');

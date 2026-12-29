@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::audio::StereoInput;
 use crate::display::Layouts;
 use crate::webrtc::pipeline::{MediaPipeline, PipelineAudio, PipelineConfig, PipelineHost};
 use crate::ws::host::{
@@ -297,6 +298,8 @@ pub struct WebRtcDeps {
     pub pipelines: Arc<dyn PipelineFactory>,
     /// The audio engine, built with `Framing::Raw`.
     pub audio: Option<Arc<dyn PipelineAudio>>,
+    /// The stereo input, which the WebSocket plane plays into too; `None` for none.
+    pub stereo: Option<Arc<StereoInput>>,
     pub webcam: Arc<dyn Webcam>,
     pub stats: Arc<dyn Stats>,
     pub supervisor: Arc<dyn Supervisor>,

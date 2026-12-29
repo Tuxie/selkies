@@ -84,7 +84,7 @@ All messages sent to the client must be JavaScript objects with a `type` propert
     *   **Description:** Mutes (`true`) or unmutes (`false`) the local audio playback.
 *   **`audioDeviceSelected`**
     *   **Payload:** `{ type: 'audioDeviceSelected', context: <string>, deviceId: <string> }`
-    *   **Description:** Sets the preferred audio device. `context` can be `'input'` (microphone) or `'output'` (speakers).
+    *   **Description:** Sets the preferred audio device. `context` can be `'input'` (microphone), `'stereo'` (the stereo input), or `'output'` (speakers). An input takes `'disabled'` for no device too, which the stereo input starts with, and both inputs' picks are persisted. The stereo input is there on the primary display's page, while `stereo_input_enabled` is on; `pipelineControl` with the pipeline `microphone` turns on whichever inputs have a device.
 
 ### Input & Interaction Controls
 
@@ -148,7 +148,7 @@ All messages sent to the client must be JavaScript objects with a `type` propert
         *   `audio_bitrate` (Number): Audio bitrate in bps (e.g., 320000).
         *   `audio_codec` (String): `opus` or `pcm`.
         *   `audio_target_buffer_ms` (Number): How much sound the player aims to keep buffered, in milliseconds. Up to 10 it is the length of one audio packet, which the server is asked for and every page of the display shares. Over that it is what this page's player aims to hold in reserve, and the server is only asked for its longest packets up to 10 ms.
-        *   `audio_low_latency_hint` (Boolean): Ask the browser for its smallest audio output buffer. This page's own; its playback is rebuilt.
+        *   `audio_low_latency_hint` (Boolean): Ask the browser for its smallest audio output buffer. This page's own; its playback is rebuilt. Over WebRTC it does nothing.
         *   `scaling_dpi` (Number): Custom DPI scaling for the remote desktop.
         *   `enable_binary_clipboard` (Boolean): Enables image (binary) copy/pasting. The matching `clipboard_in_enabled` / `clipboard_out_enabled` flags toggle paste-into-session and copy-from-session.
         *   *Advanced Toggles:* `use_cpu`, `cpu_encode_threading`, `video_fullcolor`, `video_10bit`, `video_streaming_mode`, `jpeg_quality`, `use_paint_over_quality`.
@@ -242,4 +242,4 @@ An external dashboard needs to implement the following to fully control the ifra
 8.  **Audio Device Selection:**
     *   Query `navigator.mediaDevices.enumerateDevices()` in the dashboard.
     *   Populate dropdowns for audio input and output devices.
-    *   On selection change, send the `audioDeviceSelected` message with the appropriate `context` ('input' or 'output') and `deviceId`.
+    *   On selection change, send the `audioDeviceSelected` message with the appropriate `context` ('input', 'stereo', or 'output') and `deviceId`.

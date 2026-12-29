@@ -42,7 +42,8 @@
  * the player hold more audio, and once `0x08` stops it gives back what it
  * deepened by (AUDIO_PATH_HOLD_MS).
  * From the client: `0x02` microphone Opus, `0x06` webcam frames
- * (startWebcamCapture), and `0x05` gzipped large text once the server echoed
+ * (startWebcamCapture), `0x0A` a packet of the stereo input (lib/sound-input.ts),
+ * and `0x05` gzipped large text once the server echoed
  * `_gz,1`. Text messages are control. `_ping,<n>` is answered `_pong,<n>` at
  * once, which the client advertises as `_ping,1`, as it does the audio it
  * takes beside plain Opus as `_audio,red,pcm`. The client sends `SETTINGS,{json}`,
@@ -171,6 +172,8 @@ import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { createAgents } from './lib/agents.ts';
 import { createMidi } from './lib/midi.ts';
+import { INPUT_DISABLED, STEREO_DEVICE_KEY, VOICE_DEVICE_KEY, stereoFailure } from './lib/audio-inputs.ts';
+import { createSoundInput, stereoFormat, voiceFormat, type SoundFormat, type SoundInputIO } from './lib/sound-input.ts';
 import { endInTab, keepForReload, storeItem } from './lib/page-storage.ts';
 import { flipStreamMode, streamModeSettled, storeStreamMode } from './lib/mode-switch.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, isHeldSetting, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived, holdSetting, type HoldKeys } from './lib/held-settings.ts';
@@ -581,8 +584,8 @@ interface SessionSocket {
   connectAudio?(port: MessagePort): void;
   /** Tells the worker whether audio is wanted. */
   setAudioActive?(active: boolean): void;
-  /** Hands the worker a port whose messages it sends. */
-  connectSend?(port: MessagePort): void;
+  /** Hands the worker a port the messages of a sound input arrive on. */
+  connectSound?(port: MessagePort): void;
   /** Hands the worker the port camera frames arrive on. */
   connectWebcam?(port: MessagePort): void;
   /** Starts the worker's frame acknowledgements over. */
@@ -719,7 +722,6 @@ let isVideoPipelineActive = true;
 let isAudioPipelineActive = true;
 /** Audio paused only because this page streamed the second display; restored on primary. */
 let audioPausedForSecondary = false;
-let isMicrophoneActive = false;
 let isWebcamActive = false;
 let isGamepadEnabled: boolean;
 let lastReceivedVideoFrameId = -1;
@@ -811,18 +813,6 @@ const PER_DISPLAY_SETTINGS = [
     'encoder', 'scaleLocallyManual', 'use_browser_cursors', 'rate_control_mode',
     'video_bitrate', 'force_aligned_resolution', 'scaling_dpi'
 ];
-let micStream: MediaStream | null = null;
-/**
- * The microphone start under way, which a permission prompt holds for as long
- * as the user takes, as `{withdrawn}`: a stop meanwhile withdraws it.
- */
-let micPending: { withdrawn: boolean; } | null = null;
-let micAudioContext: AudioContext | null = null;
-let micSourceNode: MediaStreamAudioSourceNode | null = null;
-let micWorkletNode: AudioWorkletNode | null = null;
-let micEncodeWorker: Worker | null = null;
-/** Opus bitrate the microphone encoder is configured with, and the figure the stats report. */
-const MIC_BITRATE = 32000;
 /**
  * The sink description `announceSink` last settled on, which the stats report.
  * Each is a name followed by why it was taken, so the name alone is the part
@@ -891,7 +881,7 @@ let reconnectingInPlace = false;
  */
 let modeSinceOpen = false;
 let reconnectNoticeTimer: number | null = null;
-let carriedPipelines: { toggled: Set<unknown>; video: boolean; audio: boolean; microphone: boolean; webcam: boolean; } | null = null;
+let carriedPipelines: { toggled: Set<unknown>; video: boolean; audio: boolean; microphone: boolean; stereo: boolean; webcam: boolean; } | null = null;
 let heldInput: { message: string; at: number }[] = [];
 let inputHeldSince = 0;
 const RECONNECT_NOTICE_MS = 1500;
@@ -947,11 +937,10 @@ const AUDIO_RELAY_CEILING_MS = 80;
 const playbackContextOptions = (lowLatency: boolean): AudioContextOptions => ({ sampleRate: 48000, latencyHint: lowLatency ? 0 : 'interactive' });
 /**
  * Whether to ask the browser for its smallest output buffer
- * (`audio_low_latency_hint`): off until the setting is on, and in the
- * WebTransport mode, whose menu does not have it.
- * @returns True where the setting is on and applies.
+ * (`audio_low_latency_hint`): off until the setting is on.
+ * @returns
  */
-const wantsLowLatencyAudio = (): boolean => !webTransportWanted && window['audio_low_latency_hint'] === true;
+const wantsLowLatencyAudio = (): boolean => window['audio_low_latency_hint'] === true;
 
 /**
  * The sound the player never lets its reserve shrink under, in milliseconds
@@ -1032,6 +1021,8 @@ const CLIPBOARD_CHUNK_SIZE = 16383;
 const CLIPBOARD_BACKLOG_BYTES = 64 * 1024;
 /** Backlog re-check interval; the socket worker re-reports as the socket drains. */
 const CLIPBOARD_BACKLOG_POLL_MS = 20;
+/** How long the socket may hold a sound input's packet, in ms, before the socket worker drops the next ones. */
+const SOUND_LATE_MS = 250;
 window.manual_resolution = false;
 let manual_width: number | null = null;
 let manual_height: number | null = null;
@@ -2119,7 +2110,7 @@ function takeStreamSample(worker: {bytes: number, decodeMs: number, frames: numb
   };
   if (sum('delays') > 0) figures.present_ms = Math.round(sum('delaySum') / sum('delays') * 100) / 100;
   if (isAudioPipelineActive) figures.audio_buffer_ms = Math.round(window.currentAudioBufferDuration || 0);
-  if (isMicrophoneActive) figures.mic = `Opus, ${Math.round(MIC_BITRATE / 1000)} kbps`;
+  if (voiceInput.live()) figures.mic = `Opus, ${Math.round(voiceFormat(sessionAudioBitrate()).bitrate / 1000)} kbps`;
   if (isWebcamActive && webcamCapture) {
     figures.webcam = `${String(webcamCapture.codec || '').toUpperCase()} ${webcamCapture.width}x${webcamCapture.height} at ${webcamCapture.fps} fps`;
   }
@@ -2349,6 +2340,74 @@ const mediaPlayer = createMediaPlayer({
 
 /** The agents at work on the desktop, for the dashboards (lib/agents.ts). */
 const agents = createAgents((message: string): void => { if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(message); });
+
+/** The device picked for the microphone, or `INPUT_DISABLED` for none. */
+const voiceDevice = (): string => preferredInputDeviceId ?? getStringParam(VOICE_DEVICE_KEY, 'default')!;
+
+/** What the server says of a setting. */
+const serverValue = (key: string, fallback: string): string => String(lastServerSettings?.[key]?.value ?? fallback);
+
+/** The bitrate of the session's sound: this page's pick, or the server's. */
+const sessionAudioBitrate = (): number => getIntParam('audio_bitrate', Number(serverValue('audio_bitrate', '128000')))!;
+
+/** How the stereo input is packed: as the server codes this display's sound, or in Opus over WebTransport, which carries no other. */
+function currentStereoFormat(): SoundFormat {
+  const target = Number(window['audio_target_buffer_ms'] ?? getFloatParam('audio_target_buffer_ms', Number(serverValue('audio_target_buffer_ms', '10'))));
+  return stereoFormat({
+    codec: webTransportWanted ? 'opus' : getStringParam('audio_codec', serverValue('audio_codec', 'opus'))!,
+    bitrate: sessionAudioBitrate(),
+    packetMs: Number(audioPacketFor(lastServerSettings, target) ?? 10),
+    targetMs: target,
+  });
+}
+
+/** What the two sound inputs have in common of the core's side. */
+const soundInputIO: Pick<SoundInputIO, 'connect' | 'moduleURL' | 'opusUrl' | 'closeContext' | 'changed'> = {
+  connect: (line: MessagePort): boolean => {
+    const socket = websocket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    if (socket.connectSound) socket.connectSound(line);
+    // A socket on the page's thread has no worker to hand the line to.
+    else line.onmessage = ({ data }: MessageEvent<ArrayBuffer>): void => { if (socket.readyState === WebSocket.OPEN) socket.send(data); };
+    return true;
+  },
+  moduleURL: workletModuleURL,
+  opusUrl: opusWasmUrl,
+  closeContext: closeWorkletContext,
+  changed: (): void => {
+    setAudioSessionType(voiceInput.on() || stereoInput.on() ? 'play-and-record' : 'playback');
+    postSidebarButtonUpdate();
+  },
+};
+
+/**
+ * The client's microphone (lib/sound-input.ts). Only a device the user picked
+ * in the dashboard is insisted on: the one used last gives way to the default
+ * one (`lastInputDeviceId`), as does one picked on an earlier page. A refusal
+ * raises a dialog, or latches where the session asked rather than the user.
+ */
+const voiceInput = createSoundInput('voice', {
+  ...soundInputIO,
+  device: (): string => (voiceDevice() === INPUT_DISABLED ? INPUT_DISABLED : preferredInputDeviceId ?? lastInputDeviceId ?? voiceDevice()),
+  insisted: (): boolean => preferredInputDeviceId !== null,
+  offered: (): boolean => !isSharedMode,
+  format: (): SoundFormat => voiceFormat(sessionAudioBitrate()),
+  opened: (track: MediaStreamTrack): void => { lastInputDeviceId = track.getSettings().deviceId; },
+  failed: (err: unknown, asked: boolean): void => {
+    if (asked) alert(`Microphone error: ${String(errorName(err))} - ${String(messageOf(err))}`);
+    else if (isCaptureRefusal(err)) micDemandRefused = true;
+  },
+});
+
+/** The client's stereo input, a source of the session beside the microphone's (lib/sound-input.ts). */
+const stereoInput = createSoundInput('stereo', {
+  ...soundInputIO,
+  device: (): string => getStringParam(STEREO_DEVICE_KEY, INPUT_DISABLED)!,
+  insisted: (): boolean => true,
+  offered: (): boolean => displayId === 'primary' && !isSharedMode && clientRole !== 'viewer' && lastServerSettings?.stereo_input_enabled?.value === true,
+  format: currentStereoFormat,
+  failed: (err: unknown, asked: boolean): void => { if (asked) alert(`Stereo input error: ${stereoFailure(err)}`); },
+});
 
 /** The client's MIDI devices, handed to the session (lib/midi.ts). */
 const midi = createMidi({
@@ -5819,7 +5878,7 @@ function dropWakeLock(): void {
 function endForGood(): void {
   sessionOver = true;
   stopReconnecting();
-  stopMicrophoneCapture();
+  stopSoundInputs();
   stopWebcamCapture();
   midi.close();
   void releaseWakeLock();
@@ -5956,7 +6015,8 @@ function resumeCarriedPipelines(serverSettings: Record<string, ServerSettingEntr
       && websocket && websocket.readyState === WebSocket.OPEN) {
     websocket.send(carried.video ? 'START_VIDEO' : 'STOP_VIDEO');
   }
-  if (carried.microphone) void startMicrophoneCapture();
+  if (carried.microphone) voiceInput.turn(true, true);
+  if (carried.stereo) stereoInput.turn(true);
   if (carried.webcam) startWebcamCapture();
 }
 
@@ -6427,7 +6487,8 @@ function applyStartPolicy(serverSettings: Record<string, ServerSettingEntry>): v
   }
   if (untouched('microphone') && !startsOn('microphone_on_demand', false) && startsOn('microphone_on_start', false)
       && microphoneEnabled && !lockedOff('microphone_enabled')) {
-    void startMicrophoneCapture();
+    voiceInput.turn(true, true);
+    stereoInput.turn(true);
   }
   if (untouched('webcam') && !startsOn('webcam_on_demand', false) && startsOn('webcam_on_start', false)
       && webcamEnabled && !lockedOff('webcam_enabled')) {
@@ -6450,10 +6511,11 @@ function postSidebarButtonUpdate(): void {
     type: 'sidebarButtonStatusUpdate',
     video: isVideoPipelineActive,
     audio: isAudioPipelineActive,
-    microphone: isMicrophoneActive,
+    microphone: voiceInput.live(),
     webcam: isWebcamActive,
     gamepad: isGamepadEnabled,
-    midi: midi.held()
+    midi: midi.held(),
+    stereoInput: stereoInput.on()
   };
   console.log('Posting sidebarButtonStatusUpdate:', updatePayload);
   window.postMessage(updatePayload, window.location.origin);
@@ -6766,10 +6828,6 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         isAudioPipelineActive = message.audio;
         stateChangedFromStatus = true;
       }
-      if (message.microphone !== undefined && isMicrophoneActive !== message.microphone) {
-        isMicrophoneActive = message.microphone;
-        stateChangedFromStatus = true;
-      }
       if (message.gamepad !== undefined && isGamepadEnabled !== message.gamepad) {
         isGamepadEnabled = message.gamepad;
         stateChangedFromStatus = true;
@@ -6856,11 +6914,10 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         pipelinesToggledByUser.add('microphone');
         micDemandRefused = false;
         lastInputDeviceId = undefined;
-        if (desiredState) {
-          void startMicrophoneCapture();
-        } else {
-          stopMicrophoneCapture();
-        }
+        voiceInput.turn(!!desiredState, true);
+        // Where nothing starts, the button that asked still shows it as on.
+        if (desiredState && !voiceInput.on()) postSidebarButtonUpdate();
+        stereoInput.turn(!!desiredState, true);
       } else if (pipeline === 'webcam') {
         if (isSharedMode) {
           console.log("Shared mode: Webcam control blocked.");
@@ -6910,10 +6967,13 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
       }
       if (context === 'input') {
         preferredInputDeviceId = deviceId;
-        if (isMicrophoneActive) {
-          stopMicrophoneCapture();
-          setTimeout(startMicrophoneCapture, 150);
-        }
+        setStringParam(VOICE_DEVICE_KEY, deviceId);
+        if (voiceInput.on()) voiceInput.restart();
+        else if (stereoInput.on()) voiceInput.turn(true, true);
+      } else if (context === 'stereo') {
+        setStringParam(STEREO_DEVICE_KEY, deviceId);
+        if (stereoInput.on()) stereoInput.restart();
+        else if (voiceInput.on()) stereoInput.turn(true, true);
       } else if (context === 'output') {
         preferredOutputDeviceId = deviceId;
         void applyOutputDevice();
@@ -7361,6 +7421,10 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
   }
   // A quiet session sends nothing in the new coding until its next sound.
   if (settings.audio_codec !== undefined) noteAudioCoding(null);
+  if (['audio_bitrate', 'audio_codec', 'audio_target_buffer_ms', 'audio_frame_duration_ms'].some((key) => settings[key] !== undefined)) {
+    voiceInput.retune();
+    stereoInput.retune();
+  }
   if (settings.force_aligned_resolution !== undefined) {
     force_aligned_resolution = !!settings.force_aligned_resolution;
     storeBool('force_aligned_resolution', force_aligned_resolution);
@@ -7431,7 +7495,7 @@ function sendStatsMessage(): void {
     audioDropped: window.currentAudioDropped + window.currentAudioWorkletDropped,
     isVideoPipelineActive: isVideoPipelineActive,
     isAudioPipelineActive: isAudioPipelineActive,
-    isMicrophoneActive: isMicrophoneActive,
+    isMicrophoneActive: voiceInput.live(),
     isWebcamActive: isWebcamActive,
   };
   stats.encoderName = currentEncoderMode;
@@ -8152,11 +8216,22 @@ self.onmessage = (e) => {
     videoLastId = -1; videoAckedId = -1; videoAckSentAt = 0;
     return;
   }
-  if (m.type === 'sendPort') {
-    // Fully framed messages from another worker (the microphone encoder).
+  if (m.type === 'soundPort') {
+    // What the socket still holds of the line: the count of bytes sent behind
+    // each packet, and when it came. One that adds nothing to what is held has
+    // gone out another way, as a WebTransport datagram.
+    const held = [];
     m.port.onmessage = (ev) => {
       if (!ws || ws.readyState !== 1) return;
-      try { send(ev.data); } catch (err) { /* onclose reports */ }
+      const now = performance.now(), before = buffered();
+      while (held.length && before <= sentBytes - held[0].sent) held.shift();
+      // Late sound is of no use, and it would hold up what the user types.
+      if (held.length && now - held[0].at > ${SOUND_LATE_MS}) return;
+      try {
+        const amount = ws.bufferedAmount;
+        send(ev.data);
+        if (ws.bufferedAmount > amount) held.push({ sent: sentBytes, at: now });
+      } catch (err) { /* onclose reports */ }
     };
     return;
   }
@@ -8502,13 +8577,14 @@ class WorkerWebSocket {
   }
 
   /**
-   * Hands the worker a line that carries fully framed wire messages from
-   * another worker (the microphone encoder), so sends skip the page thread.
+   * Hands the worker a line that carries a sound input, whose messages it sends
+   * as they are, so sends skip the page thread, and drops while the socket
+   * holds earlier ones for too long.
    * @param port Transferred to the worker.
    * @returns
    */
-  connectSend(port: MessagePort): void {
-    try { this._worker.postMessage({ type: 'sendPort', port }, [port]); } catch (e) { /* closing */ }
+  connectSound(port: MessagePort): void {
+    try { this._worker.postMessage({ type: 'soundPort', port }, [port]); } catch (e) { /* closing */ }
   }
 
   /**
@@ -9442,7 +9518,8 @@ class WorkerWebSocket {
     carriedPipelines ??= {
       // What a hidden tab paused, the user left on.
       toggled: new Set(pipelinesToggledByUser), video: isVideoPipelineActive || videoPausedForHiddenTab, audio: isAudioPipelineActive,
-      microphone: isMicrophoneActive || (micPending !== null && !micPending.withdrawn && pipelinesToggledByUser.has('microphone')),
+      microphone: voiceInput.live() || (voiceInput.on() && pipelinesToggledByUser.has('microphone')),
+      stereo: stereoInput.on(),
       webcam: isWebcamActive || (webcamCapture !== null && pipelinesToggledByUser.has('webcam')),
     };
   };
@@ -9569,7 +9646,8 @@ class WorkerWebSocket {
     incomingClipboard.reset();
     if (!inputHeldSince) inputHeldSince = performance.now();
     carryPipelines();
-    if (!isSharedMode) { stopMicrophoneCapture(); stopWebcamCapture(); }
+    if (!isSharedMode) stopWebcamCapture();
+    stopSoundInputs();
     modeSinceOpen = false;
     wsGzTx = false;
     streamStarted = false;
@@ -9777,7 +9855,6 @@ class WorkerWebSocket {
     audioDecoderFailures = 0;
     isVideoPipelineActive = carried && carried.toggled.has('video') ? carried.video : true;
     isAudioPipelineActive = carried && carried.toggled.has('audio') ? carried.audio : (displayId === 'primary');
-    if (!isSharedMode) isMicrophoneActive = false;
     window.postMessage({
       type: 'pipelineStatusUpdate',
       video: isVideoPipelineActive,
@@ -10553,7 +10630,7 @@ class WorkerWebSocket {
         }
 
         if (!isSharedMode) {
-            stopMicrophoneCapture();
+            stopSoundInputs();
             stopWebcamCapture();
             if (!isTokenAuthMode) {
                 initializeInput();
@@ -11173,8 +11250,11 @@ class WorkerWebSocket {
         } else if (event.data === 'MICROPHONE_DISABLED' && !isSharedMode) {
           console.log("Server reports microphone is disabled. Stopping microphone capture.");
           microphoneEnabled = false;
-          stopMicrophoneCapture();
+          voiceInput.turn(false);
           window.postMessage({ type: 'pipelineStatusUpdate', microphone: false }, window.location.origin);
+        } else if (event.data === 'STEREO_INPUT_DISABLED') {
+          console.warn('The session takes no stereo input.');
+          stereoInput.turn(false);
         } else if (event.data === 'WEBCAM_DISABLED' && !isSharedMode) {
           console.log("Server reports webcam is disabled. Stopping webcam capture.");
           webcamEnabled = false;
@@ -11190,8 +11270,8 @@ class WorkerWebSocket {
             if (wanted !== '1') stopWebcamCapture();
             else if (!webcamDemandRefused) startWebcamCapture(true);
           } else if (subject === 'microphone' && microphoneEnabled && !pipelinesToggledByUser.has('microphone')) {
-            if (wanted !== '1') stopMicrophoneCapture();
-            else if (!micDemandRefused) void startMicrophoneCapture(true);
+            if (wanted !== '1') voiceInput.turn(false);
+            else if (!micDemandRefused) voiceInput.turn(true);
           }
         }
       }
@@ -11352,10 +11432,10 @@ class WorkerWebSocket {
     cleanupJpegStripeQueue();
     clearAllVncStripeDecoders();
     deactivateStripeWorker();
-    if (!isSharedMode) { stopMicrophoneCapture(); stopWebcamCapture(); }
+    if (!isSharedMode) stopWebcamCapture();
+    stopSoundInputs();
     isVideoPipelineActive = false;
     isAudioPipelineActive = false;
-    isMicrophoneActive = false;
     // What a drop that does not come back soon gives up.
     const teardown = (): void => {
       dropWakeLock();
@@ -12136,176 +12216,6 @@ ${opusModuleSource.replace(/^export /gm, '')}
 `;
 
 /**
- * Source of the microphone AudioWorklet: converts captured frames to s16 and
- * posts them to the page, going quiet after a run of silent chunks. A context
- * left at the engine's own rate is brought to 24 kHz first
- * (`startMicrophoneCapture`).
- */
-const micWorkletProcessorCode = `
-class MicWorkletProcessor extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.SILENCE_THRESHOLD_CHUNKS = 300;
-    this.silentChunkCounter = 0;
-    this.isSending = true;
-    // Resampling to 24 kHz: a Hann-windowed sinc low-pass under the new
-    // Nyquist, then linear interpolation between its outputs.
-    this.step = sampleRate / 24000;
-    if (this.step !== 1) {
-      const n = 31, cut = Math.min(0.5, 10800 / sampleRate);
-      const taps = Array.from({ length: n }, (_, i) => {
-        const x = i - (n - 1) / 2;
-        const sinc = x === 0 ? 2 * cut : Math.sin(2 * Math.PI * cut * x) / (Math.PI * x);
-        return sinc * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / (n - 1)));
-      });
-      const sum = taps.reduce((a, b) => a + b, 0);
-      this.taps = Float32Array.from(taps, (t) => t / sum);
-      this.history = new Float32Array(n);
-      this.prev = 0;
-      this.at = 1;
-    }
-    // The encode worker's own line in: capture then reaches it whatever the
-    // page's thread is doing. Until it is handed over, the page relays.
-    this.out = this.port;
-    this.port.onmessage = (e) => {
-      if (e.data && e.data.type === 'end') this.ended = true;
-      else if (e.data && e.data.port) this.out = e.data.port;
-    };
-  }
-  resample(input) {
-    const out = [];
-    const h = this.history, taps = this.taps;
-    for (let i = 0; i < input.length; i++) {
-      h.copyWithin(0, 1);
-      h[h.length - 1] = input[i];
-      let y = 0;
-      for (let k = 0; k < h.length; k++) y += taps[k] * h[k];
-      for (; this.at <= 1; this.at += this.step) out.push(this.prev + (y - this.prev) * this.at);
-      this.at -= 1;
-      this.prev = y;
-    }
-    return out;
-  }
-  process(inputs, outputs, parameters) {
-    if (this.ended) return false;
-    const input = inputs[0];
-    if (input && input[0]) {
-      const inputChannelData = this.step === 1 ? input[0] : this.resample(input[0]);
-      const int16Array = Int16Array.from(inputChannelData, x => x * 32767);
-      const isCurrentChunkSilent = int16Array.every(item => item === 0);
-      if (!isCurrentChunkSilent) {
-        this.isSending = true;
-        this.silentChunkCounter = 0;
-      } else {
-        this.silentChunkCounter++;
-      }
-      if (this.silentChunkCounter >= this.SILENCE_THRESHOLD_CHUNKS) {
-        this.isSending = false;
-      }
-      if (this.isSending) {
-        this.out.postMessage(int16Array.buffer, [int16Array.buffer]);
-      }
-    }
-    return true;
-  }
-}
-registerProcessor('mic-worklet-processor', MicWorkletProcessor);
-`;
-
-/**
- * Source of the microphone encode worker, which hosts the Opus AudioEncoder
- * off the main thread, mirroring the decode worker. The page forwards s16 PCM
- * as `pcm` messages and receives ready-to-send `0x02 + Opus` frames as
- * `chunk`; the restricted low-delay application is probed first. An engine
- * without AudioEncoder encodes alike on libopus in WASM, loaded from the
- * `opusUrl` of `init`.
- */
-const micEncodeWorkerCode = `
-${opusModuleSource.replace(/^export /gm, '')}
-  let encoder = null, tsUs = 0, active = true, wirePort = null, wasm = false;
-  // One Opus packet out as a 0x02 frame.
-  const send = (opus) => {
-    if (!active) return;
-    const buf = new ArrayBuffer(1 + opus.byteLength);
-    const frame = new Uint8Array(buf);
-    frame[0] = 0x02;
-    frame.set(opus, 1);
-    if (wirePort) wirePort.postMessage(buf, [buf]);
-    else self.postMessage({ type: 'chunk', buffer: buf }, [buf]);
-  };
-  // libopus in WASM for an engine with no AudioEncoder: the settings the
-  // WebCodecs path asks for, in its default 20 ms frames, which the worklet's
-  // render quanta are gathered into here.
-  const wasmEncoder = async (url) => {
-    const opus = await loadOpus(url, () => active);
-    const enc = await opus.createEncoder({ sampleRate: 24000, channels: 1, frameSize: 480,
-      application: opus.Application.RestrictedLowDelay, bitrate: ${MIC_BITRATE} });
-    const frame = new Int16Array(enc.frameSize);
-    let fill = 0;
-    return {
-      state: 'configured',
-      encode(buffer) {
-        const pcm = new Int16Array(buffer);
-        for (let i = 0; i < pcm.length;) {
-          const n = Math.min(frame.length - fill, pcm.length - i);
-          frame.set(pcm.subarray(i, i + n), fill);
-          fill += n;
-          i += n;
-          if (fill === frame.length) { fill = 0; send(enc.encode(frame)); }
-        }
-      },
-      close() { this.state = 'closed'; enc.free(); },
-    };
-  };
-  const onPcm = (buffer) => {
-    if (!active || !encoder || encoder.state !== 'configured') return;
-    if (!buffer || !(buffer instanceof ArrayBuffer) || buffer.byteLength === 0) return;
-    if (wasm) { try { encoder.encode(buffer); } catch (err) {} return; }
-    const numFrames = buffer.byteLength / 2;
-    const audioData = new AudioData({ format: 's16', sampleRate: 24000, numberOfFrames: numFrames, numberOfChannels: 1, timestamp: tsUs, data: buffer });
-    tsUs += Math.round(numFrames * 1e6 / 24000);
-    try { encoder.encode(audioData); } catch (err) {}
-    audioData.close();
-  };
-  self.onmessage = async (e) => {
-    const m = e.data;
-    if (m.type === 'pcmPort') { m.port.onmessage = (ev) => onPcm(ev.data); return; }
-    if (m.type === 'wirePort') { wirePort = m.port; return; }
-    if (m.type === 'init') {
-      if (typeof AudioEncoder === 'undefined') {
-        try {
-          if (!m.opusUrl) throw new Error('no AudioEncoder and no WASM encoder to fall back on');
-          const enc = await wasmEncoder(m.opusUrl);
-          if (!active) { enc.close(); return; }
-          encoder = enc;
-          wasm = true;
-          self.postMessage({ type: 'ready', wasm: true });
-        } catch (err) { self.postMessage({ type: 'error', message: String(err && err.message) }); }
-        return;
-      }
-      const base = { codec: 'opus', sampleRate: 24000, numberOfChannels: 1, bitrate: ${MIC_BITRATE} };
-      let cfg = { ...base, opus: { application: 'lowdelay' } };
-      try { const s = await AudioEncoder.isConfigSupported(cfg); if (!s || !s.supported) cfg = base; } catch (err) { cfg = base; }
-      try {
-        encoder = new AudioEncoder({
-          output: (chunk) => {
-            const opus = new Uint8Array(chunk.byteLength);
-            chunk.copyTo(opus);
-            send(opus);
-          },
-          error: (err) => self.postMessage({ type: 'error', message: String(err && err.message) }),
-        });
-        encoder.configure(cfg);
-        self.postMessage({ type: 'ready' });
-      } catch (err) { self.postMessage({ type: 'error', message: String(err && err.message) }); }
-      return;
-    }
-    if (m.type === 'pcm') { onPcm(m.buffer); return; }
-    if (m.type === 'stop') { active = false; try { encoder && encoder.state !== 'closed' && encoder.close(); } catch (err) {} encoder = null; return; }
-  };
-`;
-
-/**
  * Names this page's audio to the platform's audio session
  * (`navigator.audioSession`, WebKit): 'playback' while it plays the stream,
  * so iOS keeps it audible with the ring/silent switch on (an AudioContext
@@ -12319,192 +12229,16 @@ ${opusModuleSource.replace(/^export /gm, '')}
  * @param type 'playback' or 'play-and-record'.
  */
 function setAudioSessionType(type: string): void {
+  if (type === 'playback' && (voiceInput.on() || stereoInput.on())) return;
   try {
     if (navigator.audioSession && navigator.audioSession.type !== type) navigator.audioSession.type = type;
   } catch (e) { /* the engine refused the type */ }
 }
 
-/**
- * Starts the microphone uplink: getUserMedia at 24 kHz mono with processing
- * on, the capture worklet, and the encode worker whose Opus frames go
- * straight onto the socket, so only encoded bytes cross the wire and the
- * server decodes in pcmflux. A track that ends (the device unplugged, its
- * permission taken back) stops the uplink. Only a device the user picked in the
- * dashboard is insisted on: the one used last gives way to the default one
- * (`lastInputDeviceId`). Blocked for shared viewers.
- *
- * @param [askedByServer] The session asked rather than the user, so a refusal
- *   latches instead of raising a dialog.
- */
-async function startMicrophoneCapture(askedByServer: boolean = false): Promise<void> {
-  if (isSharedMode) {
-    console.log("Shared mode: Microphone capture blocked.");
-    isMicrophoneActive = false;
-    postSidebarButtonUpdate();
-    return;
-  }
-  // A request withdrawn is still open until the browser answers it, and holds up no other.
-  if (isMicrophoneActive || (micPending && !micPending.withdrawn) || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    if (!isMicrophoneActive) isMicrophoneActive = false;
-    postSidebarButtonUpdate();
-    return;
-  }
-  const pending = { withdrawn: false };
-  const ask = (deviceId: string | null | undefined): Promise<MediaStream> => navigator.mediaDevices.getUserMedia({
-    audio: {
-      deviceId: deviceId ? { exact: deviceId } : undefined,
-      sampleRate: 24000,
-      channelCount: 1,
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true
-    },
-    video: false
-  });
-  micPending = pending;
-  try {
-    setAudioSessionType('play-and-record');
-    const stream = await ask(preferredInputDeviceId ?? lastInputDeviceId).catch((e: unknown): Promise<MediaStream> => {
-      // Not asked for as `ideal`: Chromium opens its default device over that.
-      if (pending.withdrawn || preferredInputDeviceId || !lastInputDeviceId || errorName(e) !== 'OverconstrainedError') throw e;
-      return ask(null);
-    });
-    if (pending.withdrawn) {
-      stream.getTracks().forEach((track: MediaStreamTrack): void => track.stop());
-      // Another start may be under way by now, and record.
-      if (micPending === pending) setAudioSessionType('playback');
-      return;
-    }
-    micStream = stream;
-    const [track] = stream.getAudioTracks();
-    if (track) lastInputDeviceId = track.getSettings().deviceId;
-    if (micAudioContext && micAudioContext.state !== 'closed') await micAudioContext.close();
-    // Withdrawn from here on, the stop has let go of all there was.
-    if (pending.withdrawn) return;
-    micAudioContext = new AudioContext({
-      sampleRate: 24000
-    });
-    try {
-      micSourceNode = micAudioContext.createMediaStreamSource(micStream);
-    } catch (e) {
-      // An engine that cannot resample a stream into a context of another
-      // rate (Firefox before 148) refuses it at 24 kHz; at its default rate the
-      // context runs at the stream's, and the capture worklet resamples.
-      if (errorName(e) !== 'NotSupportedError') throw e;
-      await micAudioContext.close();
-      if (pending.withdrawn) return;
-      micAudioContext = new AudioContext();
-      micSourceNode = micAudioContext.createMediaStreamSource(micStream);
-      console.info(`[Main] Microphone captured at ${micAudioContext.sampleRate} Hz and resampled to 24 kHz, the engine refusing a 24 kHz context.`);
-    }
-    if (micAudioContext.state === 'suspended') await micAudioContext.resume();
-    if (pending.withdrawn) return;
-    if (typeof micWorkletProcessorCode === 'undefined' || !micWorkletProcessorCode) throw new Error("micWorkletProcessorCode undefined");
-    await micAudioContext.audioWorklet.addModule(workletModuleURL(micWorkletProcessorCode));
-    if (pending.withdrawn) return;
-    micWorkletNode = new AudioWorkletNode(micAudioContext, 'mic-worklet-processor');
-    const micEncodeWorkerURL = URL.createObjectURL(new Blob([micEncodeWorkerCode], { type: 'application/javascript' }));
-    micEncodeWorker = new Worker(micEncodeWorkerURL);
-    URL.revokeObjectURL(micEncodeWorkerURL);
-    micEncodeWorker.onmessage = (event: MessageEvent<{ type: string; buffer: ArrayBuffer; wasm?: boolean; message?: string }>): void => {
-      const m = event.data;
-      if (m.type === 'chunk') {
-        if (!(websocket && websocket.readyState === WebSocket.OPEN && isMicrophoneActive)) return;
-        try { websocket.send(m.buffer); } catch (e) { console.error("Error sending mic Opus:", e); }
-      } else if (m.type === 'ready' && m.wasm) {
-        console.log('[Main] Microphone encodes Opus on libopus in WASM, the engine having no AudioEncoder.');
-      } else if (m.type === 'error') {
-        console.error("Mic AudioEncoder error:", m.message);
-      }
-    };
-    micEncodeWorker.onerror = (e: ErrorEvent): void => console.error("Mic encode worker error:", e && e.message);
-    micEncodeWorker.postMessage({ type: 'init', opusUrl: opusWasmUrl() });
-    if (websocket && websocket.connectSend) {
-      // Capture worklet -> encode worker -> socket worker, no page hop: a
-      // stalled page then delays outgoing voice no more than incoming.
-      const pcmLine = new MessageChannel();
-      micWorkletNode.port.postMessage({ port: pcmLine.port1 }, [pcmLine.port1]);
-      micEncodeWorker.postMessage({ type: 'pcmPort', port: pcmLine.port2 }, [pcmLine.port2]);
-      const wireLine = new MessageChannel();
-      micEncodeWorker.postMessage({ type: 'wirePort', port: wireLine.port1 }, [wireLine.port1]);
-      websocket.connectSend(wireLine.port2);
-    }
-    micWorkletNode.port.onmessage = (event: MessageEvent<ArrayBuffer | null>): void => {
-      const pcm16Buffer = event.data;
-      if (!(micEncodeWorker && isMicrophoneActive)) return;
-      if (!pcm16Buffer || !(pcm16Buffer instanceof ArrayBuffer) || pcm16Buffer.byteLength === 0) return;
-      try { micEncodeWorker.postMessage({ type: 'pcm', buffer: pcm16Buffer }, [pcm16Buffer]); }
-      catch (e) { console.error("Mic PCM forward error:", e); }
-    };
-    micWorkletNode.port.onmessageerror = (event: MessageEvent): void => console.error("Error from mic worklet:", event);
-    micSourceNode.connect(micWorkletNode);
-    isMicrophoneActive = true;
-    const ended = (): void => {
-      if (micStream === stream) stopMicrophoneCapture();
-    };
-    if (track) track.addEventListener('ended', ended);
-    if (track && track.readyState === 'ended') ended();
-    else postSidebarButtonUpdate();
-  } catch (error) {
-    console.error('Failed to start microphone capture:', error);
-    if (!askedByServer && !pending.withdrawn) alert(`Microphone error: ${String(errorName(error))} - ${String(messageOf(error))}`);
-    else if (isCaptureRefusal(error)) micDemandRefused = true;
-    // What a later start has by now is its own.
-    if (micPending !== pending) return;
-    stopMicrophoneCapture();
-    // A refused request leaves the stop above nothing to release.
-    setAudioSessionType('playback');
-  } finally {
-    if (micPending === pending) micPending = null;
-  }
-}
-
-/**
- * Stops the microphone uplink and releases the stream, worklet, worker, and
- * context; a start still under way is withdrawn, so the stream its permission
- * prompt gives it is released at once.
- */
-function stopMicrophoneCapture(): void {
-  if (micPending) micPending.withdrawn = true;
-  if (!isMicrophoneActive && !micStream && !micAudioContext) {
-    if (isMicrophoneActive) {
-      isMicrophoneActive = false;
-      postSidebarButtonUpdate();
-    }
-    return;
-  }
-  if (micStream) {
-    micStream.getTracks().forEach((track: MediaStreamTrack): void => track.stop());
-    micStream = null;
-  }
-  if (micAudioContext) {
-    closeWorkletContext(micAudioContext, micWorkletNode).catch((e: unknown): void => console.error('Error closing mic AudioContext:', e));
-    micAudioContext = null;
-  }
-  if (micWorkletNode) {
-    micWorkletNode.port.onmessage = null;
-    micWorkletNode.port.onmessageerror = null;
-    try {
-      micWorkletNode.disconnect();
-    } catch (e) {}
-    micWorkletNode = null;
-  }
-  if (micEncodeWorker) {
-    try { micEncodeWorker.postMessage({ type: 'stop' }); } catch (e) {}
-    try { micEncodeWorker.terminate(); } catch (e) {}
-    micEncodeWorker = null;
-  }
-  if (micSourceNode) {
-    try {
-      micSourceNode.disconnect();
-    } catch (e) {}
-    micSourceNode = null;
-  }
-  setAudioSessionType('playback');
-  if (isMicrophoneActive) {
-    isMicrophoneActive = false;
-    postSidebarButtonUpdate();
-  }
+/** Turns the microphone and the stereo input off; a start still under way is withdrawn. */
+function stopSoundInputs(): void {
+  voiceInput.turn(false);
+  stereoInput.turn(false);
 }
 
 /**
@@ -12622,7 +12356,8 @@ function cleanup(): void {
   console.log("Cleanup: Starting cleanup process...");
   screenWatch?.stop();
   screenWatch = null;
-  if (!isSharedMode) { stopMicrophoneCapture(); stopWebcamCapture(); }
+  if (!isSharedMode) stopWebcamCapture();
+  stopSoundInputs();
   fileUploader.leave();
 
   if (websocket) {
@@ -12666,7 +12401,6 @@ function cleanup(): void {
   if (overlayInput) overlayInput.style.cursor = 'auto';
   isVideoPipelineActive = true;
   isAudioPipelineActive = true;
-  isMicrophoneActive = false;
   pipelinesToggledByUser.clear();
   serverSettingsReceived = false;
   pendingInitialAudioStart = false;
@@ -12937,7 +12671,7 @@ onPageLeave(cleanup, {
         peakPlayed = 0;
         return peak;
     },
-    busy: (): boolean => isMicrophoneActive || fileUploader.busy(),
+    busy: (): boolean => voiceInput.live() || fileUploader.busy(),
 });
 window.webrtcInput = null;
 }

@@ -143,6 +143,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "stereo_input_enabled",
+        kind: Kind::Bool,
+        default: "True",
+        help: "Offer the client a stereo input beside the microphone, for music, mixers, and good microphones: 48 kHz, without the browser's voice processing, coded as audio_codec and audio_bitrate say, or in Opus where the transport carries nothing else. The page's user picks a device for it in the audio settings, where it is disabled at first. Programs of the session record it from a PipeWire source of its own, \"Selkies Stereo\", which needs PipeWire 1.4 or later. A microphone locked off takes it along.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "midi_enabled",
         kind: Kind::Bool,
         default: "False",
@@ -566,7 +580,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "audio_low_latency_hint",
         kind: Kind::Bool,
         default: "False",
-        help: "Ask the browser for the smallest audio output buffer it runs, over WebSockets, for less delay: Chromium-based browsers grant it, others play as they do without it. Audio may then crackle on a busy client. Off, the output buffer is the browser's usual one. A page can change it for itself.",
+        help: "Ask the browser for the smallest audio output buffer it runs, over WebSockets and WebTransport, for less delay: Chromium-based browsers grant it, others play as they do without it. Audio may then crackle on a busy client. Off, the output buffer is the browser's usual one. A page can change it for itself.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -3352,6 +3366,10 @@ impl Settings {
 
     pub fn webcam_enabled(&self) -> BoolSetting {
         self.bool_setting("webcam_enabled")
+    }
+
+    pub fn stereo_input_enabled(&self) -> BoolSetting {
+        self.bool_setting("stereo_input_enabled")
     }
 
     pub fn midi_enabled(&self) -> BoolSetting {

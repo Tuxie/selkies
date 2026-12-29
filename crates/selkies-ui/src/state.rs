@@ -1832,7 +1832,13 @@ pub struct AudioDevicesState {
     /// Why there are none to pick, in the host's words, or empty.
     #[serde(default)]
     pub error: String,
+    /// The device of the stereo input. Like `selected_input` it is [`INPUT_DISABLED`] for none.
+    #[serde(default)]
+    pub selected_stereo: String,
 }
+
+/// What stands for no device where an input of sound may have none.
+pub const INPUT_DISABLED: &str = "disabled";
 
 /// Synchronized remote clipboard preview state.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

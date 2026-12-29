@@ -20,6 +20,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "stereo"
+path = "fuzz_targets/stereo.rs"
+test = false
+doc = false
+bench = false
+
 # A crate of its own, outside any workspace above it.
 [workspace]
 members = ["."]

@@ -137,7 +137,7 @@ const sends = (peer: FakePeer): unknown => ({ mic: peer.mic.track?.readyState ??
   const client = await connected();
   await client.setMicrophone(true);
   await client.setWebcam(true);
-  client._micStream?.getTracks()[0]?.stop();
+  client._mic.stream?.getTracks()[0]?.stop();
   client.webcamTrack?.stop();
   client.reset();
   const peer = await offer(client);
@@ -155,9 +155,9 @@ const sends = (peer: FakePeer): unknown => ({ mic: peer.mic.track?.readyState ??
   const client = await connected();
   await client.setMicrophone(true);
   await client.setWebcam(true);
-  const [mic, cam] = [client._micStream?.getTracks()[0], client.webcamTrack];
+  const [mic, cam] = [client._mic.stream?.getTracks()[0], client.webcamTrack];
   const off = [client.setMicrophone(false), client.setWebcam(false)];
-  const held = { mic: mic?.readyState, cam: cam?.readyState, streams: Boolean(client._micStream ?? client._webcamStream) };
+  const held = { mic: mic?.readyState, cam: cam?.readyState, streams: Boolean(client._mic.stream ?? client._webcamStream) };
   check('turned off, both devices are let go before anything is waited for', held.mic === 'ended' && held.cam === 'ended' && !held.streams, held);
   const on = await Promise.all([client.setMicrophone(true), client.setWebcam(true)]);
   await Promise.all(off);
@@ -183,7 +183,7 @@ const sends = (peer: FakePeer): unknown => ({ mic: peer.mic.track?.readyState ??
   const [mic] = peers.slice(-1).map((peer) => peer.mic);
   if (mic) mic.closed = true;
   const refused = await client.setMicrophone(true).then(() => false, () => true);
-  check('a microphone its sender refuses is let go', refused && !client._micStream, { refused, held: Boolean(client._micStream) });
+  check('a microphone its sender refuses is let go', refused && !client._mic.stream, { refused, held: Boolean(client._mic.stream) });
 }
 
 console.log(`[webrtc-uplink] ${failed ? 'FAILED' : 'OK'}`);

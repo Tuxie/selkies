@@ -459,6 +459,9 @@ pub enum CoreEvent {
         /// Why the browser gave none, or empty.
         #[serde(default)]
         error: String,
+        /// The stereo input's device ID, `disabled` for none, as an input may have none.
+        #[serde(default)]
+        selected_stereo: String,
     },
     /// Persisted browser preferences restored immediately after initialization.
     RestorePrefs {
@@ -1146,6 +1149,7 @@ impl WasmUi {
                 selected_input,
                 selected_output,
                 error,
+                selected_stereo,
             } => {
                 self.ui.state.audio_devices = AudioDevicesState {
                     inputs,
@@ -1153,6 +1157,7 @@ impl WasmUi {
                     selected_input,
                     selected_output,
                     error,
+                    selected_stereo,
                 };
                 self.ui.mark_dirty();
                 true
@@ -2456,7 +2461,7 @@ mod tests {
             r#"{"type":"clipboard","text":"copied text","truncated":false,"secret":false}"#,
             r#"{"type":"files_list","cwd":"Documents","entries":[{"name":"readme.txt","path":"Documents/readme.txt","is_dir":false,"size":42,"mtime":"2026-01-01T00:00:00Z"}],"error":null}"#,
             r#"{"type":"apps_list","entries":[{"name":"firefox","full_name":"Firefox","description":"Browser","category":"WebBrowser","installed":true,"running_job":null}],"command_enabled":true}"#,
-            r#"{"type":"audio_devices","inputs":[{"id":"mic1","label":"USB Mic"}],"outputs":[{"id":"spk1","label":"Headphones"}],"selected_input":"mic1","selected_output":"spk1"}"#,
+            r#"{"type":"audio_devices","inputs":[{"id":"mic1","label":"USB Mic"}],"outputs":[{"id":"spk1","label":"Headphones"}],"selected_input":"mic1","selected_output":"spk1","selected_stereo":"disabled"}"#,
             r#"{"type":"restore_prefs","activator_x":0.1,"activator_y":0.5,"activator_edge":"left","stats_mode":1,"stats_x":0.25,"stats_y":0.15,"translucency":76,"pelorus":true,"touch_gamepad":true,"gamepad_rumble":false}"#,
         ];
 
@@ -2485,6 +2490,7 @@ mod tests {
             assert!(st.apps.command_enabled);
             assert_eq!(st.audio_devices.inputs.len(), 1);
             assert_eq!(st.audio_devices.selected_output, "spk1");
+            assert_eq!(st.audio_devices.selected_stereo, "disabled");
             assert!(st.activator.user_positioned);
             assert_eq!(st.activator.edge, ActivatorEdge::Left);
             assert_eq!(st.stats_overlay.mode, StatsOverlayMode::CompactStrip);

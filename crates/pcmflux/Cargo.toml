@@ -29,7 +29,7 @@ default = ["pulse"]
 # PulseAudio/PipeWire (on Windows WASAPI) live capture (`AudioCapture`) and mic playback (`AudioPlayback`).
 # Leave off (`default-features = false`) for applications feeding PCM directly into
 # `PushAudioEncoder` with no sound server dependency.
-pulse = ["dep:libpulse-binding", "dep:bytemuck", "dep:windows", "dep:windows-core"]
+pulse = ["dep:libpulse-binding", "dep:libloading", "dep:bytemuck", "dep:windows", "dep:windows-core"]
 # `python` builds the Python bridge (src/python.rs) over the Rust API; without it the
 # crate links no interpreter. The Python build (setup.py) also asks for the extension
 # module; left off, the crate links the interpreter, which is what `cargo test
@@ -47,6 +47,7 @@ libc = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 libpulse-binding = { version = "2.30", optional = true }
+libloading = { version = "0.9", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", optional = true, features = [

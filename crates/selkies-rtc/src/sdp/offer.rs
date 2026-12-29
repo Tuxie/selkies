@@ -28,7 +28,8 @@ use std::collections::HashSet;
 
 use super::codecs::{
     self, HeaderExtension, MediaKind, filter_preferred_codecs, find_common_codecs,
-    find_common_header_extensions, receive_only_payload_types, with_payload_types,
+    find_common_header_extensions, own_payload_types, receive_only_payload_types,
+    with_payload_types,
 };
 use super::h264::is_codec_compatible;
 use super::{
@@ -93,6 +94,8 @@ pub struct Transceiver {
     pub mline_index: Option<usize>,
     /// `setCodecPreferences`.
     pub preferred_codecs: Vec<Codec>,
+    /// What a receive-only section asks of the peer's encoder, put on each codec it offers.
+    pub asked_parameters: Vec<(String, Option<String>)>,
     /// The codecs offered, then those negotiated.
     pub codecs: Vec<Codec>,
     pub header_extensions: Vec<HeaderExtension>,
@@ -260,6 +263,7 @@ impl Session {
             mid: None,
             mline_index: None,
             preferred_codecs: Vec::new(),
+            asked_parameters: Vec::new(),
             codecs: Vec::new(),
             header_extensions: Vec::new(),
             ssrc: random_u32(),
@@ -279,6 +283,16 @@ impl Session {
     pub fn set_codec_preferences(&mut self, index: usize, preferred: Vec<Codec>) {
         if let Some(transceiver) = self.transceivers.get_mut(index) {
             transceiver.preferred_codecs = preferred;
+        }
+    }
+
+    /// Ask the peer to encode a receive-only section's sound or picture by these format parameters.
+    pub fn ask_parameters(&mut self, index: usize, parameters: &[(&str, &str)]) {
+        if let Some(transceiver) = self.transceivers.get_mut(index) {
+            transceiver.asked_parameters = parameters
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), Some((*value).to_owned())))
+                .collect();
         }
     }
 
@@ -485,6 +499,7 @@ impl Session {
         let audio_table = self.audio_codecs.clone();
         let video_table = codecs::video_codecs();
         let receive_only = receive_only_payload_types(&audio_table, &video_table);
+        let mut taken = Vec::new();
         for transceiver in &mut self.transceivers {
             let table = match transceiver.kind {
                 MediaKind::Audio => &audio_table,
@@ -494,10 +509,17 @@ impl Session {
             if transceiver.direction == Direction::RecvOnly
                 && let Some(mapping) = receive_only.get(&transceiver.kind)
             {
+                let own = own_payload_types(&offered, mapping, &receive_only, &taken);
                 offered = offered
                     .iter()
-                    .map(|c| with_payload_types(c, mapping))
+                    .map(|c| with_payload_types(c, &own))
                     .collect();
+                for codec in &mut offered {
+                    taken.push(codec.payload_type);
+                    codec
+                        .parameters
+                        .extend(transceiver.asked_parameters.iter().cloned());
+                }
             }
             transceiver.codecs = offered;
             transceiver.header_extensions = codecs::header_extensions(transceiver.kind);

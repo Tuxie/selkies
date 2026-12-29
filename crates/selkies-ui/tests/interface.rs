@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 
 use selkies_ui::batch::UiCmd;
 use selkies_ui::contract::{
-    ClientCapabilities, ConnectionStatus, InputOwnership, SessionRole, StreamKind, UiCommand,
-    UiShellId,
+    ClientCapabilities, ConnectionStatus, InputOwnership, SessionRole, StreamKind, TransportKind,
+    UiCommand, UiShellId,
 };
 use selkies_ui::font::{Face, measure_text};
 use selkies_ui::i18n::Locale;
@@ -27,8 +27,9 @@ use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
     ActivatorEdge, AppEntry, AppJobInfo, CertificateAsk, ClipboardState, FileEntry, FilePrompt,
-    HomeAsk, HubTab, LinkAsk, MediaPlayerInfo, ModalKind, Opening, PageFigures, PageNotice,
-    PageTool, StatsOverlayMode, TelemetrySample, ToastLevel, Told, TransportUse, Unfinished,
+    HomeAsk, HubTab, INPUT_DISABLED, LinkAsk, MediaPlayerInfo, ModalKind, Opening, PageFigures,
+    PageNotice, PageTool, StatsOverlayMode, TelemetrySample, ToastLevel, Told, TransportUse,
+    Unfinished,
 };
 use selkies_ui::tree::{Prose, What, Width};
 use serde_json::{Value, json};
@@ -623,6 +624,44 @@ fn a_page_alone_asks_its_browser_for_low_latency() {
 }
 
 #[test]
+fn a_page_has_two_inputs_of_sound_and_either_may_have_no_device() {
+    let stereo = "list:audio_stereo";
+    let mut ui = with_sound(UiShellId::Aura, ViewportPreset::Desktop1080p.metrics());
+    assert!(ui.scene().find(stereo).is_none(), "the session has none");
+    let flag = |value: bool| ServerSettingState {
+        value: json!(value),
+        ..ServerSettingState::default()
+    };
+    let settings = &mut ui.state.settings;
+    settings.set_server_setting("stereo_input_enabled", flag(true));
+    let held = &mut ui.state.audio_devices;
+    held.selected_stereo = INPUT_DISABLED.to_owned();
+    ui.rebuild();
+    assert!(
+        !ui.state.has_no_input(),
+        "the microphone is the system's own"
+    );
+    let _ = press(&mut ui, "list:audio_input");
+    ui.rebuild();
+    let _ = press(&mut ui, "set:audio_input:disabled");
+    assert_eq!(ui.state.audio_devices.selected_input, INPUT_DISABLED);
+    assert!(ui.state.has_no_input(), "nothing is left to turn on");
+    ui.rebuild();
+    let _ = press(&mut ui, stereo);
+    ui.rebuild();
+    let _ = press(&mut ui, "set:audio_stereo:");
+    assert_eq!(ui.state.audio_devices.selected_stereo, "");
+    assert!(!ui.state.has_no_input());
+    ui.state.is_secondary_display = true;
+    ui.rebuild();
+    assert!(ui.scene().find(stereo).is_none(), "a second display's page");
+    ui.state.is_secondary_display = false;
+    ui.state.device.browser = false;
+    ui.rebuild();
+    assert!(ui.scene().find(stereo).is_none(), "the native client");
+}
+
+#[test]
 fn the_form_of_the_sound_is_picked_over_websockets_alone() {
     let rows = |ui: &mut SelkiesUi| {
         ui.rebuild();
@@ -646,18 +685,23 @@ fn the_form_of_the_sound_is_picked_over_websockets_alone() {
     ui.state.snapshot.role = SessionRole::Viewer;
     assert_eq!(rows(&mut ui), [false; 3], "it is not a viewer's");
     ui.state.snapshot.role = SessionRole::Controller;
-    for (by, there) in [
-        ("webtransport", false),
-        ("webrtc", false),
-        ("websockets", true),
+    for (by, kind, there) in [
+        (
+            "webtransport",
+            TransportKind::WebSockets,
+            [false, false, true],
+        ),
+        ("webrtc", TransportKind::WebRtc, [false; 3]),
+        ("websockets", TransportKind::WebSockets, [true; 3]),
     ] {
         ui.state.transport_in_use = carried(by);
-        assert_eq!(rows(&mut ui), [there; 3], "{by}");
+        ui.state.snapshot.transport = kind;
+        assert_eq!(rows(&mut ui), there, "{by}");
     }
     // A page is told of its transport by the setting.
     ui.state.transport_in_use = None;
     let _ = ui.state.set("transport", json!("webtransport"));
-    assert_eq!(rows(&mut ui), [false; 3]);
+    assert_eq!(rows(&mut ui), [false, false, true]);
     let _ = ui.state.set("transport", json!("websockets"));
     ui.state.is_secondary_display = true;
     assert_eq!(rows(&mut ui), [false; 3]);

@@ -2228,8 +2228,9 @@ impl WsService {
     /// The client settings snapshot as it applies to one display: the boot payload patched with
     /// what the display streams with, since clients key their wire-format demux off its encoder,
     /// plus `ws_max_message_bytes`, `second_screen` and `ui_sidebar_show_apps` as effective
-    /// availability, `gamepads_available` and `webcam_available` where the host has none, and
-    /// `machine_trouble` where the display is another machine's whose picture is away.
+    /// availability, `gamepads_available` and `webcam_available` where the host has none, no
+    /// `stereo_input_enabled` where the session can have none, and `machine_trouble` where the
+    /// display is another machine's whose picture is away.
     pub(crate) fn settings_payload_for_display(&self, display_id: &str) -> Map<String, Json> {
         let mut payload = settings().client_payload();
         let mut live = {
@@ -2268,6 +2269,7 @@ impl WsService {
             payload.insert("gamepads_available".into(), json!({"value": false}));
         }
         crate::webcam::tell_host_camera(&mut payload, crate::webcam::host_has_camera());
+        crate::audio::tell_stereo_input(&mut payload, self.deps.audio.offers_stereo());
         if let Some(trouble) = self.deps.display.machine_trouble() {
             payload.insert("machine_trouble".into(), json!({"value": trouble}));
         }
