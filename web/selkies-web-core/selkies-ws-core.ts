@@ -42,8 +42,8 @@
  * the player hold more audio, and once `0x08` stops it gives back what it
  * deepened by (AUDIO_PATH_HOLD_MS).
  * From the client: `0x02` microphone Opus, `0x06` webcam frames
- * (startWebcamCapture), `0x0A` a block of the DAW input, which no
- * page sends yet, and `0x05` gzipped large text once the server echoed
+ * (startWebcamCapture), `0x0A` a block of the DAW input (lib/daw-capture.ts),
+ * and `0x05` gzipped large text once the server echoed
  * `_gz,1`. Text messages are control. `_ping,<n>` is answered `_pong,<n>` at
  * once, which the client advertises as `_ping,1`, as it does the audio it
  * takes beside plain Opus as `_audio,red,pcm`. The client sends `SETTINGS,{json}`,
@@ -91,7 +91,7 @@
  * handles `setVolume`, `setMute`, `setScaleLocally`, `setSynth`,
  * `showVirtualKeyboard`, `setUseCssScaling`, `setAntiAliasing`,
  * `setUseBrowserCursors`, `setRawPointerMotion`, `setMacCmdAsCtrl`,
- * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `agentControl` (lib/agents.ts), `setMidi`, `setTrackpadSpeed`, `setTouchScroll`,
+ * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `agentControl` (lib/agents.ts), `setMidi`, `setDawInput`, `setDawInputBuffer`, `setDawInputDevice`, and `setDawInputPacket` (lib/daw-capture.ts), `setTrackpadSpeed`, `setTouchScroll`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
@@ -171,6 +171,7 @@ import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { createAgents } from './lib/agents.ts';
+import { createDawInput } from './lib/daw-capture.ts';
 import { createMidi } from './lib/midi.ts';
 import { endInTab, keepForReload, storeItem } from './lib/page-storage.ts';
 import { flipStreamMode, streamModeSettled, storeStreamMode } from './lib/mode-switch.ts';
@@ -586,6 +587,8 @@ interface SessionSocket {
   connectSend?(port: MessagePort): void;
   /** Hands the worker the port camera frames arrive on. */
   connectWebcam?(port: MessagePort): void;
+  /** Hands the worker the port the DAW input's messages arrive on. */
+  connectDaw?(port: MessagePort): void;
   /** Starts the worker's frame acknowledgements over. */
   resetVideoAck?(): void;
   /** Has the worker send a page's ping, numbered on its own counter. */
@@ -1033,6 +1036,8 @@ const CLIPBOARD_CHUNK_SIZE = 16383;
 const CLIPBOARD_BACKLOG_BYTES = 64 * 1024;
 /** Backlog re-check interval; the socket worker re-reports as the socket drains. */
 const CLIPBOARD_BACKLOG_POLL_MS = 20;
+/** How much of the DAW input the socket may hold, in samples a channel, before the socket worker drops the next of it: 100 ms. */
+const DAW_BACKLOG_SAMPLES = 4800;
 window.manual_resolution = false;
 let manual_width: number | null = null;
 let manual_height: number | null = null;
@@ -2358,6 +2363,19 @@ const midi = createMidi({
   readStored: (key: string): string | null => getStringParam(key, null),
   store: setBoolParam,
   changed: (): void => { window.postMessage({ type: 'pipelineStatusUpdate', midi: midi.held() }, window.location.origin); },
+});
+
+/** The client's sound card, handed to a DAW in the session (lib/daw-capture.ts). */
+const dawInput = createDawInput({
+  plays: (): boolean => displayId === 'primary' && !isSharedMode && clientRole !== 'viewer' && !sessionOver,
+  connect: (line: MessagePort): void => websocket?.connectDaw?.(line),
+  readStored: (key: string): string | null => getStringParam(key, null),
+  store: setBoolParam,
+  storeText: setStringParam,
+  moduleURL: workletModuleURL,
+  closeContext: closeWorkletContext,
+  changed: (): void => { window.postMessage({ type: 'pipelineStatusUpdate', dawInput: dawInput.capture() }, window.location.origin); },
+  failed: (reason: string): void => alert(`DAW input error: ${reason}`),
 });
 
 function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEntry>): Record<string, unknown> {
@@ -5813,9 +5831,9 @@ function dropWakeLock(): void {
 
 /**
  * Ends what a page whose session is over for good would leave on until it is
- * closed: the reconnects, the microphone, the webcam, the MIDI devices, and the
- * screen's wake lock, which nothing takes again. The page stays, with why it
- * ended.
+ * closed: the reconnects, the microphone, the webcam, the MIDI devices, the
+ * DAW input, and the screen's wake lock, which nothing takes again. The page
+ * stays, with why it ended.
  */
 function endForGood(): void {
   sessionOver = true;
@@ -5823,6 +5841,7 @@ function endForGood(): void {
   stopMicrophoneCapture();
   stopWebcamCapture();
   midi.close();
+  dawInput.close();
   void releaseWakeLock();
 }
 
@@ -6454,7 +6473,8 @@ function postSidebarButtonUpdate(): void {
     microphone: isMicrophoneActive,
     webcam: isWebcamActive,
     gamepad: isGamepadEnabled,
-    midi: midi.held()
+    midi: midi.held(),
+    dawInput: dawInput.capture()
   };
   console.log('Posting sidebarButtonStatusUpdate:', updatePayload);
   window.postMessage(updatePayload, window.location.origin);
@@ -6491,7 +6511,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
   if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
     || mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)
     || agents.control(message)
-    || midi.pick(message.type, message.value)) return;
+    || midi.pick(message.type, message.value) || dawInput.pick(message.type, message.value)) return;
   switch (message.type) {
     case 'machineButton':
       if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(`vm,${String(message.value)}`);
@@ -7318,6 +7338,7 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
   mediaKeys.push(settings);
   mediaPlayer.push(settings);
   midi.push(settings);
+  dawInput.push(settings);
   if (settings.debug !== undefined) {
     debug = settings.debug === true;
     // Persisted even when server-authored: the reload settles on the stored flag.
@@ -8161,6 +8182,16 @@ self.onmessage = (e) => {
     };
     return;
   }
+  if (m.type === 'dawPort') {
+    m.port.onmessage = (ev) => {
+      if (!ws || ws.readyState !== 1) return;
+      // Late sound is of no use, and it would hold up what the user types.
+      const channels = new Uint8Array(ev.data)[2];
+      if (buffered() > ${DAW_BACKLOG_SAMPLES} * 4 * channels) return;
+      try { send(ev.data); } catch (err) { /* onclose reports */ }
+    };
+    return;
+  }
   if (m.type === 'webcamPort') {
     m.port.onmessage = (ev) => {
       const f = ev.data;
@@ -8521,6 +8552,16 @@ class WorkerWebSocket {
    */
   connectWebcam(port: MessagePort): void {
     try { this._worker.postMessage({ type: 'webcamPort', port }, [port]); } catch (e) { /* closing */ }
+  }
+
+  /**
+   * Hands the worker a line that carries the DAW input, whose messages it sends
+   * as they are, and drops while the socket holds too much.
+   * @param port Transferred to the worker.
+   * @returns
+   */
+  connectDaw(port: MessagePort): void {
+    try { this._worker.postMessage({ type: 'dawPort', port }, [port]); } catch (e) { /* closing */ }
   }
 
   /**
@@ -9567,6 +9608,7 @@ class WorkerWebSocket {
     pagePings.closed();
     streamStats.disconnected();
     midi.disconnected();
+    dawInput.disconnected();
     incomingClipboard.reset();
     if (!inputHeldSince) inputHeldSince = performance.now();
     carryPipelines();
@@ -10471,7 +10513,10 @@ class WorkerWebSocket {
         publishViewerGrants({ input: hasAccess });
         inputTaken = hasAccess;
         if (machineTrouble) updateStatusDisplay();
-        if (hasAccess) midi.permitted();
+        if (hasAccess) {
+            midi.permitted();
+            dawInput.permitted();
+        }
 
         if (window.webrtcInput) {
             if (hasAccess) {
@@ -10775,6 +10820,7 @@ class WorkerWebSocket {
               mediaKeys.resolve(obj.settings);
               mediaPlayer.resolve(obj.settings);
               midi.resolve(obj.settings);
+              dawInput.resolve(obj.settings);
               // After the gates above, so the one-time initial push honors them.
               void maybeSendInitialClipboard();
               titleFromSettings(obj.settings);
@@ -11176,6 +11222,8 @@ class WorkerWebSocket {
           microphoneEnabled = false;
           stopMicrophoneCapture();
           window.postMessage({ type: 'pipelineStatusUpdate', microphone: false }, window.location.origin);
+        } else if (event.data === 'DAW_INPUT_DISABLED') {
+          dawInput.unavailable();
         } else if (event.data === 'WEBCAM_DISABLED' && !isSharedMode) {
           console.log("Server reports webcam is disabled. Stopping webcam capture.");
           webcamEnabled = false;
@@ -11303,6 +11351,7 @@ class WorkerWebSocket {
     mediaPlayer.disconnected();
     agents.disconnected();
     midi.disconnected();
+    dawInput.disconnected();
     // No renewal will come; a rumble playing stops now rather than at its lease.
     if (window.webrtcInput && typeof window.webrtcInput.stopRumble === 'function') window.webrtcInput.stopRumble();
     incomingClipboard.reset();
@@ -12624,6 +12673,7 @@ function cleanup(): void {
   screenWatch?.stop();
   screenWatch = null;
   if (!isSharedMode) { stopMicrophoneCapture(); stopWebcamCapture(); }
+  dawInput.close();
   fileUploader.leave();
 
   if (websocket) {

@@ -130,6 +130,12 @@ All messages sent to the client must be JavaScript objects with a `type` propert
 *   **`setMidi`**
     *   **Payload:** `{ type: 'setMidi', value: <boolean> }`
     *   **Description:** Whether the page hands the client's MIDI devices to the session, for which the browser asks the user. Persisted as the user's `midi_enabled` choice; the `midi` of `pipelineStatusUpdate` says whether the page has them.
+*   **`setDawInput`**
+    *   **Payload:** `{ type: 'setDawInput', value: <boolean> }`
+    *   **Description:** Whether the page captures the client's sound card for a DAW in the session, for which the browser asks the user. WebSockets and WebTransport only. Persisted as the user's `daw_input_enabled` choice; the `dawInput` of `pipelineStatusUpdate` says what the page captures.
+*   **`setDawInputBuffer` / `setDawInputDevice` / `setDawInputPacket`**
+    *   **Payload:** `{ type: 'setDawInputBuffer', value: <string> }`, and the others alike
+    *   **Description:** How many samples the session holds back at the least (one of the values `daw_input_buffer` allows), the `deviceId` to capture (empty for the browser's default), and the packet size in samples (`32`, `64`, `96`, or `128`, where the browser can choose). Each is persisted. The buffer is changed as the capture goes on; the other two begin it anew.
 *   **`touchinput:trackpad` / `touchinput:touch`**
     *   **Payload:** `{ type: 'touchinput:trackpad' }` or `{ type: 'touchinput:touch' }`
     *   **Description:** Switches touch interaction between relative trackpad mode and absolute touch mode.
@@ -182,10 +188,10 @@ The client pushes state changes and telemetry back to the parent window (`window
         *   `isVideoPipelineActive`, `isAudioPipelineActive`, `isMicrophoneActive`: Current pipeline states.
         *   `encoderName`: The actively negotiated video encoder.
 *   **`pipelineStatusUpdate`**
-    *   **Payload:** `{ type: 'pipelineStatusUpdate', video?: <boolean>, audio?: <boolean>, microphone?: <boolean>, gamepad?: <boolean>, midi?: <boolean> }`
+    *   **Payload:** `{ type: 'pipelineStatusUpdate', video?: <boolean>, audio?: <boolean>, microphone?: <boolean>, gamepad?: <boolean>, midi?: <boolean>, dawInput?: <{ channels: <number>, packet: <number>, rate: <number | null> } | null> }`
     *   **Description:** Sent whenever a media pipeline starts, stops, or errors out. Use this to keep UI toggle buttons in sync.
 *   **`sidebarButtonStatusUpdate`**
-    *   **Payload:** `{ type: 'sidebarButtonStatusUpdate', video: <boolean>, audio: <boolean>, microphone: <boolean>, gamepad: <boolean>, midi: <boolean> }`
+    *   **Payload:** `{ type: 'sidebarButtonStatusUpdate', video: <boolean>, audio: <boolean>, microphone: <boolean>, gamepad: <boolean>, midi: <boolean>, dawInput: <object | null> }`
     *   **Description:** Similar to `pipelineStatusUpdate`, explicitly formatted for updating external UI buttons.
 *   **`clientRoleUpdate`**
     *   **Payload:** `{ type: 'clientRoleUpdate', role: <string> }`
