@@ -25,23 +25,23 @@ use std::time::{Duration, Instant};
 
 use libloading::Library;
 
-use super::ring::{RATE, Reader};
+use super::ring::{Reader, SAMPLE_RATE};
 
 const LIBRARY: &str = "libpipewire-0.3.so.0";
 /// How long a new node may take to reach the graph.
-const CONNECT: Duration = Duration::from_secs(3);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// PipeWire's resampling quality, of 0 to 14: its own default, which delays the sound by about
 /// 0.6 ms at 48 kHz, where a host set up for the best sound has it wait for 2 ms and more.
-const QUALITY: u32 = 4;
+const RESAMPLE_QUALITY: u32 = 4;
 
 /// `PW_DIRECTION_OUTPUT` and `PW_ID_ANY`.
-const OUTPUT: c_int = 1;
-const ANY: u32 = u32::MAX;
+const DIRECTION_OUTPUT: c_int = 1;
+const ID_ANY: u32 = u32::MAX;
 /// `PW_STREAM_FLAG_MAP_BUFFERS` and `_RT_PROCESS`.
-const FLAGS: c_int = 1 << 2 | 1 << 4;
+const STREAM_FLAGS: c_int = 1 << 2 | 1 << 4;
 /// `PW_STREAM_STATE_UNCONNECTED` and `_PAUSED`; an error is below both.
-const UNCONNECTED: c_int = 0;
-const PAUSED: c_int = 2;
+const STATE_UNCONNECTED: c_int = 0;
+const STATE_PAUSED: c_int = 2;
 
 type Handle = *mut c_void;
 
@@ -198,7 +198,7 @@ unsafe extern "C" fn state_changed(
     // SAFETY: the caller's, and no field another thread changes is read but the atomic ones.
     let state = unsafe { &(*data.cast::<Shared>()).state };
     state.store(new, Ordering::Release);
-    if new < UNCONNECTED {
+    if new < STATE_UNCONNECTED {
         let reason = if error.is_null() {
             "no reason given".into()
         } else {
@@ -278,7 +278,7 @@ fn format_pod(channels: usize) -> Vec<u64> {
         (1, 3, 1),
         (2, 3, 1),
         (0x1_0001, 3, float),
-        (0x1_0003, 4, RATE),
+        (0x1_0003, 4, SAMPLE_RATE),
         (0x1_0004, 4, channels),
     ] {
         words.extend([key, 0, 4, kind, value, 0]);
@@ -329,16 +329,16 @@ impl Node {
                 functions,
                 channels,
                 stream: AtomicPtr::new(ptr::null_mut()),
-                state: AtomicI32::new(UNCONNECTED),
+                state: AtomicI32::new(STATE_UNCONNECTED),
                 reader: UnsafeCell::new(reader),
             }),
         };
         node.connect(channels, frames)?;
-        let deadline = Instant::now() + CONNECT;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
         loop {
             match node.shared.state.load(Ordering::Acquire) {
-                PAUSED.. => return Ok(node),
-                ..UNCONNECTED => return Err("the node was refused".into()),
+                STATE_PAUSED.. => return Ok(node),
+                ..STATE_UNCONNECTED => return Err("the node was refused".into()),
                 _ if Instant::now() >= deadline => return Err("the daemon does not answer".into()),
                 _ => thread::sleep(Duration::from_millis(5)),
             }
@@ -352,7 +352,7 @@ impl Node {
         let properties = CString::new(format!(
             "{{ media.class = Audio/Source node.name = selkies-daw-input \
              node.description = \"Selkies DAW Input\" node.virtual = true node.physical = true \
-             node.latency = {frames}/{RATE} priority.session = 1 resample.quality = {QUALITY} }}"
+             node.latency = {frames}/{SAMPLE_RATE} priority.session = 1 resample.quality = {RESAMPLE_QUALITY} }}"
         ))
         .map_err(|err| err.to_string())?;
         let pod = format_pod(channels);
@@ -384,7 +384,14 @@ impl Node {
                 (&raw mut *self.shared).cast(),
             );
             let formats = formats.as_mut_ptr();
-            let told = (functions.pw_stream_connect)(self.stream, OUTPUT, ANY, FLAGS, formats, 1);
+            let told = (functions.pw_stream_connect)(
+                self.stream,
+                DIRECTION_OUTPUT,
+                ID_ANY,
+                STREAM_FLAGS,
+                formats,
+                1,
+            );
             if told < 0 {
                 return Err(format!("pw_stream_connect failed ({told})"));
             }
@@ -397,7 +404,7 @@ impl Node {
 
     /// Whether the node has left the graph.
     pub fn failed(&self) -> bool {
-        self.shared.state.load(Ordering::Acquire) <= UNCONNECTED
+        self.shared.state.load(Ordering::Acquire) <= STATE_UNCONNECTED
     }
 }
 

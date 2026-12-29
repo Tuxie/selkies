@@ -20,7 +20,7 @@ fuzz_target!(|data: &[u8]| {
     };
     assert!((1..=packet::MAX_CHANNELS).contains(&packet.channels));
     assert!((1..=packet::MAX_FRAMES).contains(&packet.frames));
-    assert!(packet.minimum <= packet::MAX_MINIMUM);
+    assert!(packet.minimum <= packet::MAX_MINIMUM_FRAMES);
     let samples = packet.samples();
     assert_eq!(samples.len(), packet.channels * packet.frames);
     assert_eq!(data.len(), 11 + 4 * samples.len());

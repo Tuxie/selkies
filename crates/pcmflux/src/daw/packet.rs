@@ -19,13 +19,13 @@ pub(crate) const MAX_CHANNELS: usize = 32;
 /// The most frames a packet holds: many times what a browser captures at once, and 43 ms.
 pub(crate) const MAX_FRAMES: usize = 2048;
 /// The most frames a client may ask to have held back: 85 ms.
-pub(crate) const MAX_MINIMUM: u32 = 4096;
+pub(crate) const MAX_MINIMUM_FRAMES: u32 = 4096;
 /// The bytes ahead of the frames.
-const HEADER: usize = 11;
+const HEADER_BYTES: usize = 11;
 /// The format of 32-bit float samples, the one there is.
-const FLOAT: u8 = 0;
+const FORMAT_F32: u8 = 0;
 /// The flag of a capture's first packet.
-const FIRST: u8 = 1;
+const FLAG_FIRST: u8 = 1;
 
 /// One packet, its frames still as they came.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,11 +45,14 @@ impl<'a> Packet<'a> {
     /// Read a packet; `None` for one of another format, out of the bounds above, or whose bytes
     /// are not whole frames.
     pub fn parse(data: &'a [u8]) -> Option<Self> {
-        let (header, body) = data.split_first_chunk::<HEADER>()?;
+        let (header, body) = data.split_first_chunk::<HEADER_BYTES>()?;
         let [format, channels, flags, m0, m1, m2, m3, p0, p1, p2, p3] = *header;
         let channels = usize::from(channels);
         let minimum = u32::from_le_bytes([m0, m1, m2, m3]);
-        if format != FLOAT || !(1..=MAX_CHANNELS).contains(&channels) || minimum > MAX_MINIMUM {
+        if format != FORMAT_F32
+            || !(1..=MAX_CHANNELS).contains(&channels)
+            || minimum > MAX_MINIMUM_FRAMES
+        {
             return None;
         }
         let (samples, rest) = body.as_chunks::<4>();
@@ -62,7 +65,7 @@ impl<'a> Packet<'a> {
         }
         Some(Packet {
             channels,
-            first: flags & FIRST != 0,
+            first: flags & FLAG_FIRST != 0,
             minimum,
             position: u32::from_le_bytes([p0, p1, p2, p3]),
             frames,
@@ -89,7 +92,7 @@ pub(crate) fn packet(
     channels: u8,
     samples: &[f32],
 ) -> Vec<u8> {
-    let mut out = vec![FLOAT, channels, u8::from(first)];
+    let mut out = vec![FORMAT_F32, channels, u8::from(first)];
     out.extend(minimum.to_le_bytes());
     out.extend(position.to_le_bytes());
     out.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
@@ -135,9 +138,13 @@ mod tests {
             None,
             "half a sample"
         );
-        assert_eq!(Packet::parse(&good[..HEADER]), None, "no frames");
-        assert_eq!(Packet::parse(&good[..HEADER - 1]), None, "half a header");
-        for minimum in [MAX_MINIMUM + 1, u32::MAX] {
+        assert_eq!(Packet::parse(&good[..HEADER_BYTES]), None, "no frames");
+        assert_eq!(
+            Packet::parse(&good[..HEADER_BYTES - 1]),
+            None,
+            "half a header"
+        );
+        for minimum in [MAX_MINIMUM_FRAMES + 1, u32::MAX] {
             assert_eq!(Packet::parse(&packet(true, minimum, 0, 1, &[0.0])), None);
         }
         let most = vec![0.0; MAX_FRAMES * MAX_CHANNELS];

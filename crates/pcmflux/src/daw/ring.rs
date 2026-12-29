@@ -21,25 +21,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
-use super::arrivals::{Arrivals, SECOND};
+use super::arrivals::{Arrivals, NANOS_PER_SECOND};
 use super::packet::Packet;
 
 /// The rate all sound is sent at, in Hz.
-pub(crate) const RATE: u32 = 48_000;
+pub(crate) const SAMPLE_RATE: u32 = 48_000;
 /// How far off the reader may be, in nanoseconds; less is made up for by speed. Behind by more it
 /// skips, and ahead by more, as the client asks for much more to be held back, it waits.
-const EXCESS: i64 = 15 * SECOND / 1000;
+const MAX_OFFSET_NS: i64 = 15 * NANOS_PER_SECOND / 1000;
 /// The time over which it is smoothed how far behind the reader is, in nanoseconds.
-const SMOOTH: f64 = 0.5 * SECOND as f64;
+const SMOOTHING_NS: f64 = 0.5 * NANOS_PER_SECOND as f64;
 /// The change of speed for each nanosecond the reader is off: 500 ppm for a millisecond.
-const STEER: f64 = 500e-12;
+const RATE_CHANGE_PER_NS: f64 = 500e-12;
 /// The most the speed is changed by. It is less than two cents, a pitch nobody tells from another.
-const BEND: f64 = 1000e-6;
+const MAX_RATE_CHANGE: f64 = 1000e-6;
 /// What a gap in the positions may come to and be filled with silence: this part of a second.
 /// Anything else is another capture.
-const GAP: u32 = 10;
+const MAX_GAP_DIVISOR: u32 = 10;
 /// Frames over which sound fades in or out, or one stretch of it into another.
-const FADE: usize = 64;
+const FADE_FRAMES: usize = 64;
 
 /// The frames, and how far they are written.
 struct Ring {
@@ -64,16 +64,16 @@ impl Ring {
     }
 
     /// How long so many `frames` play, in nanoseconds.
-    fn time(&self, frames: u64) -> i64 {
-        (i128::from(frames) * i128::from(SECOND) / i128::from(RATE)) as i64
+    fn frames_to_nanos(&self, frames: u64) -> i64 {
+        (i128::from(frames) * i128::from(NANOS_PER_SECOND) / i128::from(SAMPLE_RATE)) as i64
     }
 
     /// The frames played in so many nanoseconds.
-    fn at(&self, time: i64) -> u64 {
-        (i128::from(time.max(0)) * i128::from(RATE) / i128::from(SECOND)) as u64
+    fn nanos_to_frames(&self, time: i64) -> u64 {
+        (i128::from(time.max(0)) * i128::from(SAMPLE_RATE) / i128::from(NANOS_PER_SECOND)) as u64
     }
 
-    fn since(&self, moment: Instant) -> i64 {
+    fn nanos_since_epoch(&self, moment: Instant) -> i64 {
         moment.saturating_duration_since(self.epoch).as_nanos() as i64
     }
 }
@@ -98,7 +98,7 @@ pub(crate) struct Reader {
 
 /// A buffer for a capture of so many `channels`, a quarter of a second long at least.
 pub(crate) fn ring(channels: usize) -> (Writer, Reader) {
-    let size = (RATE as usize / 4).next_power_of_two();
+    let size = (SAMPLE_RATE as usize / 4).next_power_of_two();
     let ring = Arc::new(Ring {
         channels,
         samples: (0..size * channels).map(|_| AtomicU32::new(0)).collect(),
@@ -111,7 +111,7 @@ pub(crate) fn ring(channels: usize) -> (Writer, Reader) {
     let writer = Writer {
         ring: Arc::clone(&ring),
         next: None,
-        gap: RATE / GAP,
+        gap: SAMPLE_RATE / MAX_GAP_DIVISOR,
         arrivals: Arrivals::new(),
     };
     let reader = Reader {
@@ -145,9 +145,9 @@ impl Writer {
             }
         }
         let due = self.arrivals.take(
-            ring.since(now),
-            ring.time(at),
-            ring.time(packet.minimum.into()),
+            ring.nanos_since_epoch(now),
+            ring.frames_to_nanos(at),
+            ring.frames_to_nanos(packet.minimum.into()),
         );
         let mut samples = packet.samples();
         for _ in 0..packet.frames {
@@ -172,14 +172,14 @@ impl Reader {
         let wanted = frames as u64;
         let written = ring.written.load(Ordering::Acquire);
         let begins = ring.begins.load(Ordering::Relaxed);
-        let played = ring.since(now) - ring.due.load(Ordering::Relaxed);
+        let played = ring.nanos_since_epoch(now) - ring.due.load(Ordering::Relaxed);
         let ahead = written.saturating_sub(self.read);
         if self.read < begins || ahead > ring.size as u64 / 2 + wanted {
             self.playing = false;
         }
         if !self.playing {
             self.behind = 0.0;
-            let until = ring.at(played);
+            let until = ring.nanos_to_frames(played);
             if until < self.read.max(begins) + wanted || until > written {
                 out.fill(0.0);
                 return 1.0;
@@ -198,13 +198,13 @@ impl Reader {
             self.playing = false;
             return 1.0;
         }
-        let behind = played - ring.time(self.read + wanted);
-        if behind > EXCESS {
+        let behind = played - ring.frames_to_nanos(self.read + wanted);
+        if behind > MAX_OFFSET_NS {
             let from = self.read;
-            self.read = ring.at(played).min(written) - wanted;
+            self.read = ring.nanos_to_frames(played).min(written) - wanted;
             self.behind = 0.0;
             self.copy(out);
-            let faded = frames.min(FADE);
+            let faded = frames.min(FADE_FRAMES);
             for (n, frame) in out.chunks_exact_mut(ring.channels).take(faded).enumerate() {
                 let t = (n + 1) as f32 / (faded + 1) as f32;
                 for (new, old) in frame.iter_mut().zip(ring.frame(from + n as u64)) {
@@ -214,14 +214,14 @@ impl Reader {
             return 1.0;
         }
         self.copy(out);
-        if behind < -EXCESS {
+        if behind < -MAX_OFFSET_NS {
             fade_out(out, ring.channels);
             self.playing = false;
             return 1.0;
         }
-        let share = (ring.time(wanted) as f64 / SMOOTH).min(1.0);
+        let share = (ring.frames_to_nanos(wanted) as f64 / SMOOTHING_NS).min(1.0);
         self.behind += (behind as f64 - self.behind) * share;
-        1.0 - (self.behind * STEER).clamp(-BEND, BEND)
+        1.0 - (self.behind * RATE_CHANGE_PER_NS).clamp(-MAX_RATE_CHANGE, MAX_RATE_CHANGE)
     }
 
     /// Copy the next frames into `out` and move past them.
@@ -235,18 +235,18 @@ impl Reader {
     }
 }
 
-/// Scale the first [`FADE`] frames of `out` by `gain`, which is given how far through they are.
+/// Scale the first [`FADE_FRAMES`] frames of `out` by `gain`, which is given how far through they are.
 fn fade(out: &mut [f32], channels: usize, gain: impl Fn(f32) -> f32) {
-    let faded = (out.len() / channels).min(FADE);
+    let faded = (out.len() / channels).min(FADE_FRAMES);
     for (n, frame) in out.chunks_exact_mut(channels).take(faded).enumerate() {
         let gain = gain((n + 1) as f32 / (faded + 1) as f32);
         frame.iter_mut().for_each(|sample| *sample *= gain);
     }
 }
 
-/// Fade the last [`FADE`] frames of `out` into silence.
+/// Fade the last [`FADE_FRAMES`] frames of `out` into silence.
 fn fade_out(out: &mut [f32], channels: usize) {
-    let tail = out.len().saturating_sub(FADE * channels);
+    let tail = out.len().saturating_sub(FADE_FRAMES * channels);
     fade(&mut out[tail..], channels, |t| 1.0 - t);
 }
 
@@ -254,13 +254,13 @@ fn fade_out(out: &mut [f32], channels: usize) {
 mod tests {
     use std::time::Duration;
 
-    use super::super::arrivals::{MOST, SPARE};
+    use super::super::arrivals::{MAX_RESERVE_NS, MIN_RESERVE_NS};
     use super::super::packet::packet;
     use super::*;
 
-    const MS: f64 = 1e-3;
+    const MILLISECOND: f64 = 1e-3;
     /// The time every packet takes at least.
-    const WAY: f64 = 7.0 * MS;
+    const TRANSIT_TIME: f64 = 7.0 * MILLISECOND;
 
     /// A client whose packets take their time to come, and a graph at 48 kHz that plays them, each
     /// by a clock of its own and in blocks of its own. Times are in seconds.
@@ -324,7 +324,7 @@ mod tests {
 
         /// When a frame was captured.
         fn captured(&self, frame: u64) -> f64 {
-            frame as f64 / (f64::from(RATE) * (1.0 + self.ppm * 1e-6))
+            frame as f64 / (f64::from(SAMPLE_RATE) * (1.0 + self.ppm * 1e-6))
         }
 
         fn moment(&self, time: f64) -> Instant {
@@ -341,10 +341,11 @@ mod tests {
             let cycles = (seconds * 48_000.0 / f64::from(self.quantum)) as u32;
             for _ in 0..cycles {
                 self.cycle += 1;
-                let now = f64::from(self.cycle) * f64::from(self.quantum) / 48_000.0 + 0.4 * MS;
+                let now =
+                    f64::from(self.cycle) * f64::from(self.quantum) / 48_000.0 + 0.4 * MILLISECOND;
                 loop {
                     let whole = self.captured(u64::from(self.sent + self.block));
-                    let arrives = self.arrived.max(whole + WAY + late(whole));
+                    let arrives = self.arrived.max(whole + TRANSIT_TIME + late(whole));
                     if arrives > now {
                         break;
                     }
@@ -361,11 +362,11 @@ mod tests {
                 self.rest -= out.len() as f64;
                 let played = self.reader.playing;
                 self.lasts = self.reader.fill(&mut out, self.moment(now));
-                assert!((self.lasts - 1.0).abs() < BEND + 1e-9);
+                assert!((self.lasts - 1.0).abs() < MAX_RATE_CHANGE + 1e-9);
                 heard.gaps += usize::from(played && !self.reader.playing);
                 if self.reader.playing {
                     let first = self.reader.read - out.len() as u64;
-                    heard.delays.push(now - self.captured(first) - WAY);
+                    heard.delays.push(now - self.captured(first) - TRANSIT_TIME);
                 }
             }
             heard
@@ -373,12 +374,12 @@ mod tests {
 
         /// What the blocks at both ends take, which no buffer can do without.
         fn blocks(&self) -> f64 {
-            f64::from(self.block) / f64::from(RATE) + f64::from(self.quantum) / 48_000.0
+            f64::from(self.block) / f64::from(SAMPLE_RATE) + f64::from(self.quantum) / 48_000.0
         }
     }
 
     /// The blocks a session may have: the packet and the graph's.
-    const KINDS: [(u32, u32); 5] = [(128, 128), (64, 64), (64, 128), (128, 64), (128, 1024)];
+    const BLOCK_SIZES: [(u32, u32); 5] = [(128, 128), (64, 64), (64, 128), (128, 64), (128, 1024)];
 
     /// Numbers from 0 to 1 as if by chance, the same for the same `seed`.
     fn chance(seed: f64) -> f64 {
@@ -394,13 +395,16 @@ mod tests {
 
     #[test]
     fn an_even_way_has_the_least_delay_there_can_be() {
-        for (block, quantum) in KINDS {
+        for (block, quantum) in BLOCK_SIZES {
             let mut session = Session::new(block, quantum, 0.0);
             let heard = session.run(60.0, |_| 0.0);
             let spare = heard.last() - session.blocks();
             assert_eq!(heard.gaps, 0, "{block} {quantum}");
-            assert!((0.4 * MS..0.6 * MS).contains(&spare), "{spare}");
-            assert!(heard.spread() < 0.1 * MS, "{block} {quantum}");
+            assert!(
+                (0.4 * MILLISECOND..0.6 * MILLISECOND).contains(&spare),
+                "{spare}"
+            );
+            assert!(heard.spread() < 0.1 * MILLISECOND, "{block} {quantum}");
         }
     }
 
@@ -410,38 +414,45 @@ mod tests {
             let mut session = Session::new(128, 128, ppm);
             let heard = session.run(600.0, |_| 0.0);
             assert_eq!(heard.gaps, 0, "{ppm}");
-            assert!(heard.spread() < 0.5 * MS, "{ppm}: {}", heard.spread());
+            assert!(
+                heard.spread() < 0.5 * MILLISECOND,
+                "{ppm}: {}",
+                heard.spread()
+            );
         }
-        for (block, quantum) in KINDS {
+        for (block, quantum) in BLOCK_SIZES {
             for ppm in [-300.0, -100.0, 100.0, 300.0] {
                 let mut session = Session::new(block, quantum, ppm);
                 let heard = session.run(40.0, |_| 0.0);
                 assert_eq!(heard.gaps, 0, "{block} {quantum} {ppm}");
                 let most = if ppm.abs() > 100.0 { 1.5 } else { 0.5 };
-                assert!(heard.spread() < most * MS, "{block} {quantum} {ppm}");
+                assert!(
+                    heard.spread() < most * MILLISECOND,
+                    "{block} {quantum} {ppm}"
+                );
             }
         }
     }
 
     #[test]
     fn jitter_is_made_up_for_and_then_given_back() {
-        for (block, quantum) in KINDS {
+        for (block, quantum) in BLOCK_SIZES {
             let mut session = Session::new(block, quantum, 50.0);
             let before = session.run(10.0, |_| 0.0).last();
-            session.run(10.0, jitter(0.5 * MS));
-            let during = session.run(60.0, jitter(0.5 * MS));
+            session.run(10.0, jitter(0.5 * MILLISECOND));
+            let during = session.run(60.0, jitter(0.5 * MILLISECOND));
             assert!(during.gaps <= 1, "{block} {quantum}: {}", during.gaps);
-            assert!(during.last() > before + 2.0 * MS);
-            assert!(during.last() < before + 10.0 * MS);
+            assert!(during.last() > before + 2.0 * MILLISECOND);
+            assert!(during.last() < before + 10.0 * MILLISECOND);
             let after = session.run(45.0, |_| 0.0);
             assert_eq!(after.gaps, 0);
-            assert!((after.last() - before).abs() < 0.5 * MS);
+            assert!((after.last() - before).abs() < 0.5 * MILLISECOND);
         }
     }
 
     #[test]
     fn a_stall_is_one_gap_and_no_delay() {
-        for (block, quantum) in KINDS {
+        for (block, quantum) in BLOCK_SIZES {
             let mut session = Session::new(block, quantum, 0.0);
             let before = session.run(5.3, |_| 0.0).last();
             let stalled = move |time: f64| (5.5 - time).max(0.0);
@@ -449,8 +460,8 @@ mod tests {
             assert_eq!(during.gaps, 1, "{block} {quantum}");
             let after = session.run(20.0, |_| 0.0);
             assert_eq!(after.gaps, 0);
-            assert!((after.delays[0] - before).abs() < 0.5 * MS);
-            assert!(after.spread() < 0.5 * MS);
+            assert!((after.delays[0] - before).abs() < 0.5 * MILLISECOND);
+            assert!(after.spread() < 0.5 * MILLISECOND);
         }
     }
 
@@ -459,13 +470,13 @@ mod tests {
         for minimum in [32, 64, 96, 128, 192, 256, 384, 512, 1024, 2048, 3072, 4096] {
             let mut session = Session::new(128, 128, 0.0);
             session.minimum = minimum;
-            let held = f64::from(minimum) / f64::from(RATE);
+            let held = f64::from(minimum) / f64::from(SAMPLE_RATE);
             let heard = session.run(3.0, |_| 0.0);
-            assert!((heard.last() - session.blocks() - held).abs() < 0.1 * MS);
+            assert!((heard.last() - session.blocks() - held).abs() < 0.1 * MILLISECOND);
             let shaken = session.run(3.0, |time| {
                 let into = time - 4.0;
                 if into > 0.0 {
-                    (held - 0.5 * MS - into).max(0.0)
+                    (held - 0.5 * MILLISECOND - into).max(0.0)
                 } else {
                     0.0
                 }
@@ -482,20 +493,22 @@ mod tests {
             session.run(3.0, |_| 0.0);
             session.minimum = to;
             assert_eq!(session.run(15.0, |_| 0.0).gaps, gaps, "{from} to {to}");
-            let least = (f64::from(to) / f64::from(RATE)).max(0.5 * MS);
+            let least = (f64::from(to) / f64::from(SAMPLE_RATE)).max(0.5 * MILLISECOND);
             let off = session.run(1.0, |_| 0.0).last() - session.blocks() - least;
-            assert!(off.abs() < 0.2 * MS, "{from} to {to}: {off}");
+            assert!(off.abs() < 0.2 * MILLISECOND, "{from} to {to}: {off}");
         }
     }
 
     #[test]
     fn a_network_past_the_limit_costs_sound_and_not_delay() {
         let mut session = Session::new(128, 128, 0.0);
-        let heard = session.run(60.0, jitter(8.0 * MS));
+        let heard = session.run(60.0, jitter(8.0 * MILLISECOND));
         assert!(heard.gaps > 10);
         let most = heard.delays.iter().copied().fold(0.0, f64::max);
         assert!(
-            most < session.blocks() + MOST as f64 / SECOND as f64 + 2.0 * MS,
+            most < session.blocks()
+                + MAX_RESERVE_NS as f64 / NANOS_PER_SECOND as f64
+                + 2.0 * MILLISECOND,
             "{most}"
         );
     }
@@ -552,7 +565,7 @@ mod tests {
 
         fn read(&mut self) -> Vec<f32> {
             let mut out = vec![-1.0; 128];
-            let now = self.now(SPARE as f64 / SECOND as f64 + 1e-6);
+            let now = self.now(MIN_RESERVE_NS as f64 / NANOS_PER_SECOND as f64 + 1e-6);
             self.reader.fill(&mut out, now);
             self.turn += 1;
             out
@@ -577,7 +590,10 @@ mod tests {
         let mut turns = Turns::new();
         assert_eq!(turns.turn(), [0.0; 128], "it is not time yet");
         let out = turns.turn();
-        assert!(counts(&out[FADE..], 1.0 + FADE as f32), "{out:?}");
+        assert!(
+            counts(&out[FADE_FRAMES..], 1.0 + FADE_FRAMES as f32),
+            "{out:?}"
+        );
         assert!(out[0] < 1.0, "it fades in");
         for turn in 1..10_000 {
             let out = turns.turn();
@@ -595,9 +611,16 @@ mod tests {
             writer.push(&Packet::parse(&data).expect("well formed"), epoch);
         }
         let mut out = vec![0.0; 3 * 128];
-        reader.fill(&mut out, epoch + Duration::from_nanos(SPARE as u64));
+        reader.fill(
+            &mut out,
+            epoch + Duration::from_nanos(MIN_RESERVE_NS as u64),
+        );
         let (frames, _) = out.as_chunks::<3>();
-        assert!(frames[FADE..].iter().all(|frame| *frame == [1.0, 2.0, 3.0]));
+        assert!(
+            frames[FADE_FRAMES..]
+                .iter()
+                .all(|frame| *frame == [1.0, 2.0, 3.0])
+        );
     }
 
     #[test]
@@ -608,8 +631,11 @@ mod tests {
         }
         turns.reader.read += 28;
         let out = turns.read();
-        assert!(counts(&out[..100 - FADE], (9 * 128 + 29) as f32), "{out:?}");
-        assert!(out[99] < out[100 - FADE] / 10.0, "it fades out");
+        assert!(
+            counts(&out[..100 - FADE_FRAMES], (9 * 128 + 29) as f32),
+            "{out:?}"
+        );
+        assert!(out[99] < out[100 - FADE_FRAMES] / 10.0, "it fades out");
         assert_eq!(out[100..], [0.0; 28], "and is silent then");
         turns.position += 128;
         let out = turns.turn();
@@ -706,7 +732,7 @@ mod tests {
             if n.is_multiple_of(9) {
                 let mut out = [-1.0; 128];
                 let lasts = reader.fill(&mut out, now);
-                assert!((lasts - 1.0).abs() < BEND + 1e-9);
+                assert!((lasts - 1.0).abs() < MAX_RATE_CHANGE + 1e-9);
                 assert!(out.iter().all(|x| (0.0..=0.5).contains(x)));
             }
         }
