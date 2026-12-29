@@ -4,14 +4,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! An instrument's packet as a client may send it, through the parse that runs before anything is
-//! kept of it (`src/instrument/packet.rs`): what it lets pass is within its bounds, holds exactly
+//! A packet of the DAW input as a client may send it, through the parse that runs before anything is
+//! kept of it (`src/daw/packet.rs`): what it lets pass is within its bounds, holds exactly
 //! the samples its channels and frames come to, each of them a number, and nothing panics.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 
-#[path = "../../src/instrument/packet.rs"]
+#[path = "../../src/daw/packet.rs"]
 mod packet;
 
 fuzz_target!(|data: &[u8]| {
@@ -20,7 +20,7 @@ fuzz_target!(|data: &[u8]| {
     };
     assert!((1..=packet::MAX_CHANNELS).contains(&packet.channels));
     assert!((1..=packet::MAX_FRAMES).contains(&packet.frames));
-    assert!((8_000..=192_000).contains(&packet.rate));
+    assert!(packet.minimum <= packet::MAX_MINIMUM);
     let samples = packet.samples();
     assert_eq!(samples.len(), packet.channels * packet.frames);
     assert_eq!(data.len(), 11 + 4 * samples.len());

@@ -232,7 +232,7 @@ async fn a_viewer_sends_only_what_it_may() {
         .conn
         .handle_binary(Bytes::from_static(&[0x0A, 0, 1, 1]))
         .await;
-    assert!(viewer.has("INSTRUMENT_DISABLED").await);
+    assert!(viewer.has("DAW_INPUT_DISABLED").await);
     assert!(rig.audio.played.lock().is_empty());
     viewer.clear().await;
     let _ = viewer

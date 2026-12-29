@@ -26,7 +26,7 @@ use pixelflux::sink::CursorSink;
 use serde_json::{Map, Value as Json};
 use tokio::sync::broadcast;
 
-use crate::audio::{AudioDecodes, AudioPacket, InstrumentWrite, MicWrite};
+use crate::audio::{AudioDecodes, AudioPacket, DawWrite, MicWrite};
 use crate::capture::FrameBatch;
 use crate::display::Layouts;
 use crate::stats::StreamSource;
@@ -389,10 +389,10 @@ pub trait Audio: Send + Sync {
     async fn apply_initial_policy(&self, display_id: &str, viewer: bool, others_listen: bool);
     /// One connection's microphone path, named `peer` in the log.
     fn mic_uplink(&self, peer: &str) -> Box<dyn MicUplink>;
-    /// Play one block of the instrument of the page `id`; a host that has no instrument input
+    /// Play one block of the DAW input of the page `id`; a host that has none
     /// refuses it.
-    fn play(&self, _id: ClientId, _packet: &[u8]) -> InstrumentWrite {
-        InstrumentWrite::Refused
+    fn play(&self, _id: ClientId, _packet: &[u8]) -> DawWrite {
+        DawWrite::Refused
     }
     /// A page left, and plays no more.
     fn stop_playing(&self, _id: ClientId) {}

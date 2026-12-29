@@ -4,9 +4,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! The node an instrument is in PipeWire's graph: an `Audio/Source` with one port a channel.
+//! The node the DAW input is in PipeWire's graph: an `Audio/Source` with one port a channel.
 //!
-//! It is a `pw_stream`, which PipeWire wraps in its converter: the capture's rate need not be the
+//! It is a `pw_stream`, which PipeWire wraps in its converter: the sound's rate need not be the
 //! graph's, and `pw_stream_set_rate` can make the stream a little faster or slower as it plays.
 //! The library is looked for as the program runs and is never a requirement; one without that
 //! function, which is older than 1.4, is as good as none.
@@ -25,8 +25,7 @@ use std::time::{Duration, Instant};
 
 use libloading::Library;
 
-use super::InstrumentFormat;
-use super::ring::Reader;
+use super::ring::{RATE, Reader};
 
 const LIBRARY: &str = "libpipewire-0.3.so.0";
 /// How long a new node may take to reach the graph.
@@ -206,7 +205,7 @@ unsafe extern "C" fn state_changed(
             // SAFETY: the caller's.
             unsafe { CStr::from_ptr(error) }.to_string_lossy()
         };
-        elog!("[pcmflux] The instrument's PipeWire node failed: {reason}");
+        elog!("[pcmflux] The DAW input's PipeWire node failed: {reason}");
     }
 }
 
@@ -266,8 +265,8 @@ fn places(channels: usize) -> Vec<u32> {
 
 /// The format as the library reads it (`SPA_PARAM_EnumFormat`): interleaved floats of this
 /// processor.
-fn format_pod(format: InstrumentFormat) -> Vec<u64> {
-    let places = places(format.channels);
+fn format_pod(channels: usize) -> Vec<u64> {
+    let places = places(channels);
     let channels = places.len() as u32;
     let float = if cfg!(target_endian = "little") {
         0x11b
@@ -279,7 +278,7 @@ fn format_pod(format: InstrumentFormat) -> Vec<u64> {
         (1, 3, 1),
         (2, 3, 1),
         (0x1_0001, 3, float),
-        (0x1_0003, 4, format.rate),
+        (0x1_0003, 4, RATE),
         (0x1_0004, 4, channels),
     ] {
         words.extend([key, 0, 4, kind, value, 0]);
@@ -297,7 +296,7 @@ fn format_pod(format: InstrumentFormat) -> Vec<u64> {
     words.as_chunks().0.iter().map(pair).collect()
 }
 
-/// An instrument's node in the graph; dropping it takes it out.
+/// The DAW input's node in the graph; dropping it takes it out.
 pub(crate) struct Node {
     functions: Functions,
     main: Handle,
@@ -313,11 +312,10 @@ unsafe impl Send for Node {}
 
 impl Node {
     /// Connect to the PipeWire daemon and publish the source `reader` fills.
-    pub fn open(format: InstrumentFormat, frames: usize, reader: Reader) -> Result<Node, String> {
+    pub fn open(channels: usize, frames: usize, reader: Reader) -> Result<Node, String> {
         let functions = functions()?;
         // SAFETY: the name is a string, and no properties are given.
-        let main =
-            unsafe { (functions.pw_thread_loop_new)(c"pcmflux-instrument".as_ptr(), ptr::null()) };
+        let main = unsafe { (functions.pw_thread_loop_new)(c"pcmflux-daw".as_ptr(), ptr::null()) };
         if main.is_null() {
             return Err("pw_thread_loop_new failed".into());
         }
@@ -329,13 +327,13 @@ impl Node {
             _hook: Box::new(Hook([ptr::null_mut(); 6])),
             shared: Box::new(Shared {
                 functions,
-                channels: format.channels,
+                channels,
                 stream: AtomicPtr::new(ptr::null_mut()),
                 state: AtomicI32::new(UNCONNECTED),
                 reader: UnsafeCell::new(reader),
             }),
         };
-        node.connect(format, frames)?;
+        node.connect(channels, frames)?;
         let deadline = Instant::now() + CONNECT;
         loop {
             match node.shared.state.load(Ordering::Acquire) {
@@ -349,16 +347,15 @@ impl Node {
 
     /// Make the stream, and begin the loop's thread last, so that nobody else uses any of it
     /// before.
-    fn connect(&mut self, format: InstrumentFormat, frames: usize) -> Result<(), String> {
+    fn connect(&mut self, channels: usize, frames: usize) -> Result<(), String> {
         let functions = self.functions;
         let properties = CString::new(format!(
-            "{{ media.class = Audio/Source node.name = selkies-instrument \
-             node.description = \"Selkies Instrument\" node.virtual = true node.physical = true \
-             node.latency = {frames}/{} priority.session = 1 resample.quality = {QUALITY} }}",
-            format.rate
+            "{{ media.class = Audio/Source node.name = selkies-daw-input \
+             node.description = \"Selkies DAW Input\" node.virtual = true node.physical = true \
+             node.latency = {frames}/{RATE} priority.session = 1 resample.quality = {QUALITY} }}"
         ))
         .map_err(|err| err.to_string())?;
-        let pod = format_pod(format);
+        let pod = format_pod(channels);
         let mut formats = [pod.as_ptr().cast::<c_void>()];
         // SAFETY: the properties are the library's once they are given to it. The hook and the
         // shared state stay where they are until the stream is destroyed, and the events are there
@@ -375,7 +372,7 @@ impl Node {
             }
             let properties = (functions.pw_properties_new_string)(properties.as_ptr());
             self.stream =
-                (functions.pw_stream_new)(core, c"Selkies Instrument".as_ptr(), properties);
+                (functions.pw_stream_new)(core, c"Selkies DAW Input".as_ptr(), properties);
             if self.stream.is_null() {
                 return Err("pw_stream_new failed".into());
             }
@@ -428,8 +425,8 @@ impl Drop for Node {
 mod tests {
     use super::*;
 
-    fn words(format: InstrumentFormat) -> Vec<u32> {
-        let bytes: Vec<u8> = format_pod(format)
+    fn words(channels: usize) -> Vec<u32> {
+        let bytes: Vec<u8> = format_pod(channels)
             .iter()
             .flat_map(|word| word.to_ne_bytes())
             .collect();
@@ -441,29 +438,22 @@ mod tests {
             .collect()
     }
 
-    /// What `spa_format_audio_raw_build` makes of two channels at 44.1 kHz.
+    /// What `spa_format_audio_raw_build` makes of two channels at 48 kHz.
     #[test]
     #[cfg(target_endian = "little")]
     fn the_format_is_as_the_library_writes_it() {
-        let format = InstrumentFormat {
-            channels: 2,
-            rate: 44_100,
-        };
         let own = [
             0xa0, 0xf, 0x4_0003, 3, 1, 0, 4, 3, 1, 0, 2, 0, 4, 3, 1, 0, 0x1_0001, 0, 4, 3, 0x11b,
-            0, 0x1_0003, 0, 4, 4, 44_100, 0, 0x1_0004, 0, 4, 4, 2, 0, 0x1_0005, 0, 0x10, 13, 4, 3,
+            0, 0x1_0003, 0, 4, 4, 48_000, 0, 0x1_0004, 0, 4, 4, 2, 0, 0x1_0005, 0, 0x10, 13, 4, 3,
             3, 4,
         ];
-        assert_eq!(words(format), own);
+        assert_eq!(words(2), own);
     }
 
     #[test]
     fn many_channels_are_numbered() {
         for channels in [3, 8, 32] {
-            let words = words(InstrumentFormat {
-                channels,
-                rate: 48_000,
-            });
+            let words = words(channels);
             assert_eq!(words[0] as usize, 4 * (words.len() - 2));
             let named = &words[40..40 + channels];
             assert!(named.iter().copied().eq((0x1000..).take(channels)));

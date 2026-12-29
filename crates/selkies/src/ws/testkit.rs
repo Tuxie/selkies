@@ -20,7 +20,7 @@ use pixelflux::{CaptureSettings, StreamInfo, StreamStats};
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::broadcast;
 
-use crate::audio::{AudioDecodes, AudioPacket, InstrumentWrite, MicWrite};
+use crate::audio::{AudioDecodes, AudioPacket, DawWrite, MicWrite};
 use crate::capture::FrameBatch;
 use crate::display::{Layout, Layouts};
 use crate::settings::Settings;
@@ -543,9 +543,9 @@ impl Audio for FakeAudio {
     fn mic_uplink(&self, _peer: &str) -> Box<dyn MicUplink> {
         Box::new(FakeMic)
     }
-    fn play(&self, id: ClientId, packet: &[u8]) -> InstrumentWrite {
+    fn play(&self, id: ClientId, packet: &[u8]) -> DawWrite {
         self.played.lock().push((id, packet.to_vec()));
-        InstrumentWrite::Taken
+        DawWrite::Taken
     }
 }
 

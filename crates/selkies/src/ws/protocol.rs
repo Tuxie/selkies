@@ -11,8 +11,8 @@
 //! Text frames carry the control verbs. Binary frames are typed by their first byte:
 //! `0x01` audio in pcmflux's native framing, `0x03` JPEG and `0x04` video stripes as
 //! pixelflux emits them (header and all), `0x02` a client's microphone Opus packet, `0x06` a
-//! webcam frame for the virtual camera, `0x0A` a block of the instrument a client plays
-//! (`pcmflux::InstrumentPacket`), `0x05` gzip-wrapped control text, `0x07` padding
+//! webcam frame for the virtual camera, `0x0A` a block of the DAW input
+//! (`pcmflux::DawPacket`), `0x05` gzip-wrapped control text, `0x07` padding
 //! toward a page that sent `_pad,1`, which drops it unread (`PathProbe`), and `0x08` the still
 //! screen's exact pixels toward a page that sent `_still,1` (`still_message`, which the WebRTC
 //! input channel carries too), and `0x09` a piece of a larger message toward a page that sent
@@ -45,7 +45,7 @@ pub const OPCODE_WEBCAM: u8 = 0x06;
 pub const OPCODE_PADDING: u8 = 0x07;
 pub const OPCODE_STILL: u8 = 0x08;
 pub const OPCODE_PIECE: u8 = 0x09;
-pub const OPCODE_INSTRUMENT: u8 = 0x0A;
+pub const OPCODE_DAW: u8 = 0x0A;
 /// A `0x09` piece's flags: the first of its message, and the one that completes it.
 pub const PIECE_FIRST: u8 = 0x02;
 pub const PIECE_LAST: u8 = 0x01;

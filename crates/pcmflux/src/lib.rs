@@ -18,8 +18,8 @@
 //! for a retransmit — and hands each frame to a delivery thread that runs the
 //! [`AudioSink`] off the audio path, so a slow or blocked consumer can never stall the
 //! PulseAudio pump. The playback path mirrors this in reverse: it decodes the Opus mic
-//! uplink and writes PCM into a virtual sink. An instrument a client plays takes a way of its own,
-//! uncoded and straight into PipeWire's graph ([`InstrumentSource`]).
+//! uplink and writes PCM into a virtual sink. What a client plays or sings for a DAW takes a way
+//! of its own, uncoded and straight into PipeWire's graph ([`DawSource`]).
 //!
 //! The public API is [`AudioCapture`] and [`AudioPlayback`], configured by
 //! [`AudioCaptureSettings`] and [`AudioPlaybackSettings`] (whose `Default` is the
@@ -78,7 +78,7 @@ macro_rules! elog {
 mod capture;
 mod coder;
 #[cfg(all(feature = "pulse", unix))]
-mod instrument;
+mod daw;
 #[cfg_attr(not(unix), path = "ogg_sink_stub.rs")]
 mod ogg_sink;
 #[cfg(all(feature = "pulse", unix))]
@@ -100,7 +100,7 @@ mod wasapi;
 pub use wasapi::microphone_endpoint;
 
 #[cfg(all(feature = "pulse", unix))]
-pub use instrument::{InstrumentFormat, InstrumentPacket, InstrumentSource};
+pub use daw::{DawPacket, DawSource};
 #[cfg(all(feature = "pulse", unix))]
 use pulse as sessions;
 pub use push::PushAudioEncoder;

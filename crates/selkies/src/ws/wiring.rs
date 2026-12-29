@@ -22,7 +22,7 @@ use serde_json::{Map, Value as Json};
 use tokio::sync::broadcast;
 
 use crate::audio::{
-    AudioDecodes, AudioEngine, AudioPacket, Instrument, InstrumentWrite, MicWrite, MicrophoneUplink,
+    AudioDecodes, AudioEngine, AudioPacket, DawInput, DawWrite, MicWrite, MicrophoneUplink,
 };
 use crate::capture::{DisplayCapture, FrameBatch};
 use crate::core::{DisplayId, PRIMARY_DISPLAY, Role};
@@ -195,8 +195,8 @@ impl MicUplink for MicrophoneUplink {
     }
 }
 
-/// The audio engine, `Framing::Headered`, and the instrument, as the plane reads them.
-pub struct EngineAudio(pub Arc<AudioEngine>, pub Arc<Instrument>);
+/// The audio engine, `Framing::Headered`, and the DAW input, as the plane reads them.
+pub struct EngineAudio(pub Arc<AudioEngine>, pub Arc<DawInput>);
 
 #[async_trait]
 impl Audio for EngineAudio {
@@ -250,7 +250,7 @@ impl Audio for EngineAudio {
         Box::new(MicrophoneUplink::new(self.0.clone(), peer))
     }
 
-    fn play(&self, id: ClientId, packet: &[u8]) -> InstrumentWrite {
+    fn play(&self, id: ClientId, packet: &[u8]) -> DawWrite {
         self.1.write(id, packet)
     }
 

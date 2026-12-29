@@ -21,8 +21,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "instrument"
-path = "fuzz_targets/instrument.rs"
+name = "daw"
+path = "fuzz_targets/daw.rs"
 test = false
 doc = false
 bench = false
