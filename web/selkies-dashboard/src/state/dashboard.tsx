@@ -112,14 +112,12 @@ export interface DashboardState {
   webcam: boolean;
   gamepad: boolean;
   midi: boolean;
-  dawInput: boolean;
   toggleVideo: () => void;
   toggleAudio: () => void;
   toggleMicrophone: () => void;
   toggleWebcam: () => void;
   toggleGamepad: () => void;
   toggleMidi: () => void;
-  toggleDawInput: () => void;
   /** The on-screen touch gamepad is shown. */
   touchGamepad: boolean;
   toggleTouchGamepad: () => void;
@@ -253,11 +251,13 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const [isGamingMode, setIsGamingMode] = React.useState(false);
   const [video, setVideo] = React.useState(true);
   const [audio, setAudio] = React.useState(true);
-  const [microphone, setMicrophone] = React.useState(false);
+  const [voice, setVoice] = React.useState(false);
   const [webcam, setWebcam] = React.useState(false);
   const [gamepad, setGamepad] = React.useState(true);
   const [midi, setMidi] = React.useState(false);
   const [dawInput, setDawInput] = React.useState(false);
+  // One button for whichever the sound input is captured for.
+  const microphone = voice || dawInput;
   const [touchGamepad, setTouchGamepad] = React.useState(false);
   const touchGamepadSetup = React.useRef(false);
   const [trackpad, setTrackpad] = React.useState(false);
@@ -354,7 +354,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
         case "sidebarButtonStatusUpdate":
           if (message.video !== undefined) setVideo(message.video === true);
           if (message.audio !== undefined) setAudio(message.audio === true);
-          if (message.microphone !== undefined) setMicrophone(message.microphone === true);
+          if (message.microphone !== undefined) setVoice(message.microphone === true);
           if (message.webcam !== undefined) setWebcam(message.webcam === true);
           if (message.midi !== undefined) setMidi(message.midi === true);
           if (message.dawInput !== undefined) setDawInput(message.dawInput !== null);
@@ -706,14 +706,13 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     layout,
     layoutChoices,
     setLayout,
-    video, audio, microphone, webcam, gamepad, midi, dawInput,
+    video, audio, microphone, webcam, gamepad, midi,
     toggleVideo: () => post({ type: "pipelineControl", pipeline: "video", enabled: !video }),
     toggleAudio: () => post({ type: "pipelineControl", pipeline: "audio", enabled: !audio }),
     toggleMicrophone: () => post({ type: "pipelineControl", pipeline: "microphone", enabled: !microphone }),
     toggleWebcam: () => post({ type: "pipelineControl", pipeline: "webcam", enabled: !webcam }),
     toggleGamepad,
     toggleMidi: () => post({ type: "setMidi", value: !midi }),
-    toggleDawInput: () => post({ type: "setDawInput", value: !dawInput }),
     touchGamepad,
     toggleTouchGamepad,
     trackpad,

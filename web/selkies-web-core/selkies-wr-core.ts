@@ -140,6 +140,7 @@ import type { DisplayLayouts, RoleVerdict } from './lib/input.ts';
 import { isRoleVerdict } from './lib/input.ts';
 import type { FramerateSpan } from './lib/display-refresh.ts';
 import type { ServerSettingEntry } from './lib/conditional-settings.ts';
+import { AUDIO_INPUT_DEVICE_KEY } from './lib/audio-input-mode.ts';
 import { createResumedFrame } from './lib/resumed-frame.ts';
 import { createPathSilence, packetsHeard, PATH_LOOK_MS } from './lib/path-silence.ts';
 import { createStillOverlay } from './lib/still-overlay.ts';
@@ -2315,12 +2316,17 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	/**
 	 * Starts or stops the microphone uplink and reports the outcome to the sidebar.
+	 * A device picked on an earlier page gives way to the default one where it is gone.
 	 *
 	 * @param on The state asked for.
 	 * @param [askedByServer] The session asked rather than the user, so a refusal latches.
 	 */
 	function setMicrophone(on: boolean, askedByServer: boolean = false): void {
-		webrtc!.setMicrophone(on, preferredInputDeviceId).then((started: boolean | null | undefined): void => {
+		const remembered = getStringParam(AUDIO_INPUT_DEVICE_KEY, null);
+		webrtc!.setMicrophone(on, preferredInputDeviceId ?? remembered).catch((e: unknown): Promise<boolean | null | undefined> => {
+			if (preferredInputDeviceId || !remembered || errorName(e) !== 'OverconstrainedError') throw e;
+			return webrtc!.setMicrophone(on, null);
+		}).then((started: boolean | null | undefined): void => {
 			isMicrophoneActive = on && started === true;
 			postSidebarButtonUpdate();
 		}).catch((e: unknown): void => {
@@ -2694,6 +2700,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					void applyOutputDevice();
 				} else if (message.context === 'input' && message.deviceId) {
 					preferredInputDeviceId = message.deviceId;
+					setStringParam(AUDIO_INPUT_DEVICE_KEY, message.deviceId);
 					if (isMicrophoneActive && webrtc && typeof webrtc.setMicrophone === 'function') {
 						webrtc.setMicrophone(false).then((): Promise<boolean | null | undefined> =>
 							webrtc!.setMicrophone(true, preferredInputDeviceId)

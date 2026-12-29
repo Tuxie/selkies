@@ -12,19 +12,19 @@
  * its card of tabs, floats what floats beside its bar, and lists the rest in
  * its menu. Adding a panel is one entry here.
  *
- * The stream toggles every layout carries (video, audio, microphone, DAW input, webcam,
+ * The stream toggles every layout carries (video, audio, microphone, webcam,
  * MIDI devices, and the gamepad input) are a catalog of their own, `STREAMS`.
  * @module
  */
 import type * as React from "react";
-import { AudioLines, Bot, Clipboard as ClipboardIcon, FileText, Gamepad2, Joystick, Keyboard, LayoutGrid, Mic, Monitor, Music, Piano, Power, Printer, Share2, Volume2, Webcam,
+import { Bot, Clipboard as ClipboardIcon, FileText, Gamepad2, Joystick, Keyboard, LayoutGrid, Mic, Monitor, Music, Piano, Power, Printer, Share2, Volume2, Webcam,
   type LucideIcon } from "lucide-react";
 import { FilesActions, GamepadsBody, PelorusBody, SharingBody } from "@/panels/catalog-bodies";
 import { Clipboard } from "@/panels/clipboard";
 import { Machine } from "@/panels/machine";
 import { MediaPlayer } from "@/panels/media";
 import { Printing } from "@/panels/printing";
-import { AudioDeviceSettings, AudioQualitySettings, DawInputSettings, DisplaySettings, FormatSettings, PerformanceSettings, ResolutionSettings } from "@/panels/settings";
+import { AudioDeviceSettings, AudioQualitySettings, DisplaySettings, FormatSettings, PerformanceSettings, ResolutionSettings } from "@/panels/settings";
 import { ShortcutsMenu } from "@/panels/shortcuts";
 import { useDashboard, type DashboardState } from "@/state/dashboard";
 import { useSettings, useSettingsPanels } from "@/state/settings-context";
@@ -113,7 +113,6 @@ export const PANELS: PanelSpec[] = [
     cards: [
       { value: "quality", title: "settingsSections.quality", shown: ({ s }) => s.show.audioBitrate || s.show.audioCodec || s.show.audioBufferSize || s.show.audioLowLatencyHint, Body: AudioQualitySettings },
       { value: "devices", title: "settingsSections.devices", shown: () => true, Body: AudioDeviceSettings },
-      { value: "dawInput", title: "topMenu.dawInput", shown: ({ s }) => s.show.dawInput, Body: DawInputSettings },
     ],
   },
   {
@@ -210,8 +209,6 @@ export const STREAMS: StreamSpec[] = [
     allowed: (r) => r.audioToggle, on: (d) => d.audio, toggle: (d) => d.toggleAudio() },
   { id: "microphone", icon: Mic, label: "topMenu.microphone", enable: "buttons.microphoneEnableTitle", disable: "buttons.microphoneDisableTitle",
     allowed: (r) => r.microphoneToggle, on: (d) => d.microphone, toggle: (d) => d.toggleMicrophone() },
-  { id: "dawInput", icon: AudioLines, label: "topMenu.dawInput", enable: "buttons.dawInputEnableTitle", disable: "buttons.dawInputDisableTitle",
-    allowed: (r) => r.dawInputToggle, on: (d) => d.dawInput, toggle: (d) => d.toggleDawInput() },
   { id: "webcam", icon: Webcam, label: "topMenu.webcam", enable: "buttons.webcamEnableTitle", disable: "buttons.webcamDisableTitle",
     allowed: (r) => r.webcamToggle, missing: (r) => (r.hostWebcam ? null : "buttons.webcamMissing"), on: (d) => d.webcam, toggle: (d) => d.toggleWebcam() },
   { id: "midi", icon: Piano, label: "topMenu.midi", enable: "buttons.midiEnableTitle", disable: "buttons.midiDisableTitle",

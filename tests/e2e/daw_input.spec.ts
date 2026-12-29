@@ -5,19 +5,19 @@
  */
 
 // The DAW input end to end: the client's sound card, switched on from the
-// dashboard, must be a source of the session's PipeWire graph in which each
-// channel the browser captured has a port of its own, over the WebSocket and
-// over WebTransport. Chromium captures a WAV with one tone in each channel as
-// its sound card, and what the ports carry is recorded with PipeWire's own
-// tools and checked for each tone, so channels that were mixed or swapped are
-// told apart from ones that arrived.
+// dashboard with DAW as its input mode, must be a source of the session's
+// PipeWire graph in which each channel the browser captured has a port of its
+// own, over the WebSocket and over WebTransport. Chromium captures a WAV with
+// one tone in each channel as its sound card, and what the ports carry is
+// recorded with PipeWire's own tools and checked for each tone, so channels that
+// were mixed or swapped are told apart from ones that arrived.
 //
 // What the source was linked to must stay linked through a reload, a dropped
-// connection, and another buffer and packet size, all of which the dashboard's
-// controls pick here. The microphone must run beside it, apart from it. Switched
-// off it must go quiet, and it must go off by itself where the operator has it
-// locked off, where the session has no PipeWire, and as the device goes, but not
-// be offered over WebRTC, which does not carry it.
+// connection, another buffer, and a while in the voice mode, in which the
+// microphone alone is captured. Switched off it must go quiet, and it must go
+// off by itself as the device goes. An operator who locks one mode off leaves
+// the other, and WebRTC, which does not carry the DAW input, offers the
+// microphone alone.
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -33,7 +33,7 @@ import { openAudioSettings, sidebarOpen } from '../lib/dashboard.ts';
 import { onPath } from '../lib/desktop.ts';
 import { DASHBOARD_DIST, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
-import { MIC_JS, toggle, waitFor, waitStatus } from '../lib/microphone.ts';
+import { MIC_JS, waitFor, waitStatus } from '../lib/microphone.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 /** The tone in each channel of the browser's sound card. */
@@ -52,7 +52,7 @@ const DAW_JS = `
   const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
   navigator.mediaDevices.getUserMedia = async (constraints) => {
     const stream = await ask(constraints);
-    if (constraints.audio?.echoCancellation === false) window.__daw.tracks.push(...stream.getTracks());
+    if (constraints.audio?.channelCount?.ideal === 32) window.__daw.tracks.push(...stream.getTracks());
     return stream;
   };
 `;
@@ -137,9 +137,11 @@ const captures = async (page: Page): Promise<string> => JSON.stringify(await inP
 const isOn = (page: Page): Promise<boolean> => waitFor(async () => (await captures(page)).includes(`"channels":${TONES.length}`), 20, 0.1);
 const isOff = (page: Page): Promise<boolean> => waitFor(async () => (await captures(page)) === 'null', 10, 0.1);
 
-/** The sidebar's DAW input switch, as it reads while on or off. */
-const dawSwitch = (page: Page, on: boolean): ReturnType<Page['locator']> =>
-    page.locator(`button[title="${on ? 'Disable' : 'Enable'} DAW Input"]`);
+/** The sidebar's sound input switch, as it reads while on or off. */
+const inputSwitch = (page: Page, on: boolean): ReturnType<Page['locator']> =>
+    page.locator(`button[title="${on ? 'Disable' : 'Enable'} Microphone"]`);
+/** The audio settings' choice of what the sound input is captured for. */
+const modeSelect = (page: Page): ReturnType<Page['locator']> => page.locator('#audioInputModeSelect');
 
 /** What a round has: the browser on the stream page, with the sidebar open, and what it showed in dialogs. */
 interface Session { page: Page; dialogs: string[]; close: () => Promise<void> }
@@ -181,51 +183,48 @@ async function playedRound(host: Host, graph: Graph, res: Checks, transport: str
     const { page, dialogs, close } = await open(url, transport);
     try {
         res.check('off, nothing is captured and the session has no source', (await inPage(page, 'window.__daw.tracks.length')) === 0 && graph.ports().length === 0, graph.ports());
-        await dawSwitch(page, false).click();
+        await openAudioSettings(page, 'default');
+        const slider = page.locator('#dawInputBufferSlider');
+        res.check('the page starts in the voice mode, without the settings of the other', (await modeSelect(page).inputValue()) === 'voice' && (await slider.count()) === 0);
+        await modeSelect(page).selectOption('daw');
+        res.check('a mode picked with the input off captures nothing', (await slider.count()) === 1 && (await inPage(page, 'window.__daw.tracks.length')) === 0);
+        await inputSwitch(page, false).click();
         res.check('switched on, the sound card is captured with its channels', await isOn(page), await captures(page));
         res.check('and each is a port of the session', await waitFor(() => graph.ports().length === TONES.length, 15), graph.ports());
         res.check('which other programs can link to', graph.listen());
         res.check('and carries its own channel alone', await graph.hears(), await graph.hear());
 
-        await openAudioSettings(page, 'default');
-        const slider = page.locator('#dawInputBufferSlider');
         res.check('the buffer slider starts at 128 samples', (await slider.getAttribute('aria-valuetext')) === '128 samples (2.7 ms)', await slider.getAttribute('aria-valuetext'));
         await slider.fill('5');
         res.check('and goes to another, which the page keeps', (await slider.getAttribute('aria-valuetext')) === '256 samples (5.3 ms)'
-            && (await inPage(page, "Object.entries(localStorage).some(([key, value]) => key.endsWith('daw_input_buffer') && value === '256')")) === true);
+            && (await inPage(page, "Object.entries(localStorage).some(([key, value]) => key.endsWith('daw_input_buffer_samples') && value === '256')")) === true);
         res.check('what is captured is shown', (await page.locator('#dawInputCapturing').innerText()).startsWith(`Channels: ${TONES.length}`));
-        const packets = page.locator('#dawInputPacketSelect');
-        if (await packets.count()) {
-            await packets.selectOption('64');
-            res.check('another packet size is captured in', await waitFor(async () => (await captures(page)).includes('"packet":64'), 10, 0.1), await captures(page));
-            res.check('and heard, still linked', await graph.hears(), await graph.hear());
-        } else {
-            res.skip('another packet size', 'this browser has one alone');
-        }
 
-        await toggle(page, true);
-        res.check('the microphone goes on beside it', await waitStatus(page, true));
-        res.check('and leaves it as it was', (await graph.hears()) && (await isOn(page)), await graph.hear());
-        await toggle(page, false);
-        res.check('as it does going off', (await waitStatus(page, false)) && (await graph.hears()), await graph.hear());
+        await modeSelect(page).selectOption('voice');
+        res.check('the voice mode turns the input over to the microphone', (await waitStatus(page, true)) && (await isOff(page))
+            && (await inPage(page, "window.__daw.tracks.every((track) => track.readyState === 'ended')")) === true, await captures(page));
+        res.check('with the switch still on, and the source there and quiet', (await inputSwitch(page, true).count()) === 1
+            && graph.ports().length === TONES.length && (await waitFor(async () => (await graph.hear()).every(({ rms }) => rms === 0), 5, 0)), await graph.hear());
+        await modeSelect(page).selectOption('daw');
+        res.check('and the DAW mode back, still linked', (await waitStatus(page, false)) && (await isOn(page)) && (await graph.hears()), await graph.hear());
 
         await inPage(page, "window.selkiesTransport.close(3001, 'dropped')");
         res.check('it is heard over the next connection, still linked', await waitFor(() => graph.hears(), 30, 0), await graph.hear());
         res.check('from the same capture', (await inPage(page, "window.__daw.tracks.at(-1).readyState")) === 'live', await inPage(page, 'window.__daw.tracks.length'));
         await page.reload({ waitUntil: 'load' });
-        res.check('a page that comes back captures by itself, as it did', (await isOn(page)) && (await waitFor(async () => (await captures(page)).includes('"packet":') , 5)), await captures(page));
+        res.check('a page that comes back captures by itself, as it did', await isOn(page), await captures(page));
         res.check('and is heard, still linked', await waitFor(() => graph.hears(), 30, 0), await graph.hear());
 
         await sidebarOpen(page);
-        await dawSwitch(page, true).click();
+        await inputSwitch(page, true).click();
         const gone = (await isOff(page)) && (await inPage(page, "window.__daw.tracks.every((track) => track.readyState === 'ended')"));
         res.check('switched off, the device is given back', gone, await captures(page));
         res.check('and the source is there still, and quiet', graph.ports().length === TONES.length && (await waitFor(async () => (await graph.hear()).every(({ rms }) => rms === 0), 5, 0)), await graph.hear());
 
-        await dawSwitch(page, false).click();
+        await inputSwitch(page, false).click();
         res.check('switched on again it is heard', (await isOn(page)) && (await graph.hears()), await graph.hear());
         await inPage(page, "window.__daw.tracks.at(-1).dispatchEvent(new Event('ended'))");
-        res.check('a device that goes turns the switch off', (await isOff(page)) && (await waitFor(async () => (await dawSwitch(page, false).count()) === 1, 5)));
+        res.check('a device that goes turns the switch off', (await isOff(page)) && (await waitFor(async () => (await inputSwitch(page, false).count()) === 1, 5)));
         res.check('nothing was said to have failed', dialogs.length === 0, dialogs);
     } finally {
         await close();
@@ -233,19 +232,29 @@ async function playedRound(host: Host, graph: Graph, res: Checks, transport: str
     }
 }
 
-/** Sessions that have no DAW input: locked off, and without a PipeWire daemon to publish it. */
-async function noneRound(host: Host, res: Checks, transport: string): Promise<void> {
+/** Sessions that have one of the modes alone: the DAW input locked off, and the microphone. */
+async function lockedRounds(host: Host, res: Checks, transport: string): Promise<void> {
     const locked = await host.start({ label: `${transport}-locked`, mode: transport, env: env({ SELKIES_DAW_INPUT_ENABLED: 'false|locked' }) });
     const off = await open(locked.url, transport);
     try {
         await openAudioSettings(off.page, 'default');
-        const [switches, sliders] = [await dawSwitch(off.page, false).count(), await off.page.locator('#dawInputBufferSlider').count()];
-        await inPage(off.page, "window.postMessage({ type: 'setDawInput', value: true }, window.location.origin)");
-        const answered = await waitFor(() => off.dialogs.length > 0, 15, 0.1);
-        res.check('locked off, the dashboard offers nothing of it', switches === 0 && sliders === 0, { switches, sliders });
-        res.check('and the server refuses a page that sends it all the same', answered && (await isOff(off.page)), off.dialogs);
+        const offered = [await modeSelect(off.page).count(), await off.page.locator('#dawInputBufferSlider').count()];
+        await inPage(off.page, "window.postMessage({ type: 'setAudioInputMode', value: 'daw' }, window.location.origin)");
+        await inputSwitch(off.page, false).click();
+        res.check('locked off, the dashboard offers nothing of it', offered.every((count) => count === 0), offered);
+        res.check('and the input is the microphone, whatever mode a page asks for', (await waitStatus(off.page, true)) && (await inPage(off.page, 'window.__daw.tracks.length')) === 0);
     } finally {
         await off.close();
+        await host.stop();
+    }
+    const alone = await host.start({ label: `${transport}-alone`, mode: transport, env: env({ SELKIES_MICROPHONE_ENABLED: 'false|locked', SELKIES_DAW_INPUT_ENABLED: 'true' }) });
+    const daw = await open(alone.url, transport);
+    try {
+        await openAudioSettings(daw.page, 'default');
+        const offered = [await modeSelect(daw.page).count(), await daw.page.locator('#dawInputBufferSlider').count()];
+        res.check('with the microphone locked off and the DAW input on, that is the mode, and on from the start', (await isOn(daw.page)) && (await inputSwitch(daw.page, true).count()) === 1 && offered.join() === '0,1', offered);
+    } finally {
+        await daw.close();
         await host.stop();
     }
 }
@@ -255,9 +264,10 @@ async function webrtcRound(host: Host, res: Checks): Promise<void> {
     const { url } = await host.start({ label: 'webrtc', mode: 'webrtc', env: env({ SELKIES_DAW_INPUT_ENABLED: 'true' }) });
     const { page, close } = await open(url, 'webrtc');
     try {
-        const others = await waitFor(async () => (await page.locator('button[title="Enable Microphone"]').count()) === 1, 15);
-        const asked = await inPage(page, 'window.__daw.tracks.length');
-        res.check('it is not offered, and nothing captured', others && (await dawSwitch(page, false).count()) === 0 && asked === 0, { others, asked });
+        const button = await waitFor(async () => (await inputSwitch(page, false).count()) === 1, 15);
+        await openAudioSettings(page, 'default');
+        const [modes, devices] = [await modeSelect(page).count(), await page.locator('#audioInputSelect').count()];
+        res.check('the input is the microphone, with no other mode offered', button && modes === 0 && devices === 1, { button, modes, devices });
     } finally {
         await close();
         await host.stop();
@@ -276,7 +286,7 @@ for (const transport of ['websockets', 'webtransport', 'webrtc']) {
                 const why = await graph.start();
                 if (why) res.skip('the source in the session', why);
                 else await playedRound(host, graph, res, transport);
-                await noneRound(host, res, transport);
+                await lockedRounds(host, res, transport);
             }
         } finally {
             graph.stop();

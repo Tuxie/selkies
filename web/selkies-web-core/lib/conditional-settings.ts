@@ -499,9 +499,10 @@ export const MIDI_ENABLED_SPEC: SettingSpec = boolSpec("midi_enabled", false,
     (value, _ctx, io) => io.postToCore({ type: "setMidi", value }));
 
 /**
- * Whether the page captures the client's sound card for a DAW in the session.
- * Off unless chosen or set otherwise, since the browser asks its user for it.
- * The core owns it, applying and persisting it on the propagated message
+ * Whether the page captures the client's sound card for a DAW in the session,
+ * where that is what it captures sound for (lib/audio-input-mode.ts). Off
+ * unless chosen or set otherwise, since the browser asks its user for it. The
+ * core owns it, applying and persisting it on the propagated message
  * (lib/daw-capture.ts).
  */
 export const DAW_INPUT_ENABLED_SPEC: SettingSpec = boolSpec("daw_input_enabled", false,
@@ -510,16 +511,16 @@ export const DAW_INPUT_ENABLED_SPEC: SettingSpec = boolSpec("daw_input_enabled",
 /**
  * How many samples of the DAW input the session holds back at the least. A
  * stored choice counts only while the server allows it
- * (`allowedDawInputBuffer`). The core owns it, applying and persisting it on
+ * (`allowedDawInputBufferSamples`). The core owns it, applying and persisting it on
  * the propagated message (lib/daw-capture.ts).
  */
-export const DAW_INPUT_BUFFER_SPEC: SettingSpec = {
-    id: "daw_input_buffer",
-    serverKey: "daw_input_buffer",
-    storageKey: "daw_input_buffer",
-    isValid: (v, ctx) => !Array.isArray(ctx.allowedDawInputBuffer) || ctx.allowedDawInputBuffer.includes(v),
+export const DAW_INPUT_BUFFER_SAMPLES_SPEC: SettingSpec = {
+    id: "daw_input_buffer_samples",
+    serverKey: "daw_input_buffer_samples",
+    storageKey: "daw_input_buffer_samples",
+    isValid: (v, ctx) => !Array.isArray(ctx.allowedDawInputBufferSamples) || ctx.allowedDawInputBufferSamples.includes(v),
     fallback: "128",
-    propagate: (value, _ctx, io) => io.postToCore({ type: "setDawInputBuffer", value }),
+    propagate: (value, _ctx, io) => io.postToCore({ type: "setDawInputBufferSamples", value }),
 };
 
 const SETTING_SPECS: SettingSpec[] = [
@@ -527,7 +528,7 @@ const SETTING_SPECS: SettingSpec[] = [
     VIDEO_STREAMING_MODE_SPEC, USE_PAINT_OVER_QUALITY_SPEC, USE_CPU_SPEC, CPU_ENCODE_THREADING_SPEC,
     FORCE_ALIGNED_RESOLUTION_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC,
     MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC, IME_PREEDIT_SPEC, MAC_OPTION_AS_ALT_SPEC,
-    MEDIA_ARTWORK_SPEC, MEDIA_KEYS_SPEC, MIDI_ENABLED_SPEC, DAW_INPUT_ENABLED_SPEC, DAW_INPUT_BUFFER_SPEC,
+    MEDIA_ARTWORK_SPEC, MEDIA_KEYS_SPEC, MIDI_ENABLED_SPEC, DAW_INPUT_ENABLED_SPEC, DAW_INPUT_BUFFER_SAMPLES_SPEC,
 ];
 
 /**

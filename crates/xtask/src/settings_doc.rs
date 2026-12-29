@@ -102,7 +102,7 @@ const SECTIONS: &[Section] = &[
             "backpressure_queue_size",
             "microphone_enabled",
             "daw_input_enabled",
-            "daw_input_buffer",
+            "daw_input_buffer_samples",
         ],
     },
     Section {

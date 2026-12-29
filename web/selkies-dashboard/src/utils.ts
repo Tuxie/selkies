@@ -26,6 +26,7 @@
 import { getRoutePrefix, getStorageAppName, isMobileClient, isMacDesktop, isDisplayId, selectedDisplayId } from "../../selkies-web-core/lib/util.ts";
 import { queryDisplayId, queryViewOnly, urlFragmentKeyword } from "../../selkies-web-core/lib/page-url.ts";
 import { hardwareKeyboard } from "../../selkies-web-core/lib/hardware-keyboard.ts";
+import { audioInputModes } from "../../selkies-web-core/lib/audio-input-mode.ts";
 import type { ServerSettingEntry } from "../../selkies-web-core/lib/conditional-settings.ts";
 import { isRecord } from "../../selkies-web-core/lib/narrow.ts";
 import { screenScopedKey } from "../../selkies-web-core/lib/screen-scaling.ts";
@@ -346,18 +347,16 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   // There is no server-side video on/off setting.
   r.videoToggle = true;
   r.audioToggle = isSettingRenderable(s.audio_enabled);
-  r.microphoneToggle = isSettingRenderable(s.microphone_enabled);
-  r.audioInputDevice = r.microphoneToggle || s.microphone_enabled?.value === true;
+  // WebRTC does not carry the DAW input's uncompressed sound, and a second display's page does not play it.
+  const inputs = audioInputModes(serverSettings, s.mode?.value !== 'webrtc' && !isSecondaryDisplay);
+  r.microphoneToggle = (inputs.includes('voice') && isSettingRenderable(s.microphone_enabled))
+    || (inputs.includes('daw') && isSettingRenderable(s.daw_input_enabled));
+  r.audioInputDevice = inputs.length > 0;
   r.webcamToggle = isSettingRenderable(s.webcam_enabled) && shown('ui_sidebar_show_webcam');
   r.webcamEncoder = isSettingRenderable(s.webcam_encoder) && r.webcamToggle && r.hostWebcam;
   r.gamepadToggle = isSettingRenderable(s.gamepad_enabled) && r.hostGamepads;
   // Safari has no Web MIDI, nor has a page that did not come over HTTPS.
   r.midiToggle = isSettingRenderable(s.midi_enabled) && 'requestMIDIAccess' in navigator;
-
-  // Uncompressed sound in small packets, which WebRTC does not carry, nor an older server take.
-  r.dawInput = s.daw_input_enabled !== undefined && s.mode?.value !== 'webrtc'
-    && (s.daw_input_enabled.value === true || isSettingRenderable(s.daw_input_enabled));
-  r.dawInputToggle = r.dawInput && isSettingRenderable(s.daw_input_enabled);
 
   r.enableRateControl = shown('enable_rate_control');
   const transferValue = s.file_transfers?.value;

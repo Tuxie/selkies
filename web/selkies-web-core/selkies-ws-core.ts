@@ -91,7 +91,7 @@
  * handles `setVolume`, `setMute`, `setScaleLocally`, `setSynth`,
  * `showVirtualKeyboard`, `setUseCssScaling`, `setAntiAliasing`,
  * `setUseBrowserCursors`, `setRawPointerMotion`, `setMacCmdAsCtrl`,
- * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `agentControl` (lib/agents.ts), `setMidi`, `setDawInput`, `setDawInputBuffer`, `setDawInputDevice`, and `setDawInputPacket` (lib/daw-capture.ts), `setTrackpadSpeed`, `setTouchScroll`,
+ * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `agentControl` (lib/agents.ts), `setMidi`, `setAudioInputMode` (lib/audio-input-mode.ts), `setDawInputBufferSamples` (lib/daw-capture.ts), `setTrackpadSpeed`, `setTouchScroll`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
@@ -172,6 +172,7 @@ import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { createAgents } from './lib/agents.ts';
 import { createDawInput } from './lib/daw-capture.ts';
+import { AUDIO_INPUT_DEVICE_KEY, AUDIO_INPUT_MODE_KEY, audioInputMode, audioInputModes, isAudioInputMode, PICK_AUDIO_INPUT_MODE, type AudioInputMode } from './lib/audio-input-mode.ts';
 import { createMidi } from './lib/midi.ts';
 import { endInTab, keepForReload, storeItem } from './lib/page-storage.ts';
 import { flipStreamMode, streamModeSettled, storeStreamMode } from './lib/mode-switch.ts';
@@ -2365,9 +2366,14 @@ const midi = createMidi({
   changed: (): void => { window.postMessage({ type: 'pipelineStatusUpdate', midi: midi.held() }, window.location.origin); },
 });
 
+/** What the page captures the sound input for (lib/audio-input-mode.ts). */
+const currentAudioInputMode = (): AudioInputMode =>
+  audioInputMode(getStringParam(AUDIO_INPUT_MODE_KEY, null), audioInputModes(lastServerSettings, displayId === 'primary'));
+
 /** The client's sound card, handed to a DAW in the session (lib/daw-capture.ts). */
 const dawInput = createDawInput({
-  plays: (): boolean => displayId === 'primary' && !isSharedMode && clientRole !== 'viewer' && !sessionOver,
+  plays: (): boolean => displayId === 'primary' && !isSharedMode && clientRole !== 'viewer' && !sessionOver && currentAudioInputMode() === 'daw',
+  device: (): string | null => preferredInputDeviceId ?? getStringParam(AUDIO_INPUT_DEVICE_KEY, null),
   connect: (line: MessagePort): void => websocket?.connectDaw?.(line),
   readStored: (key: string): string | null => getStringParam(key, null),
   store: setBoolParam,
@@ -2377,6 +2383,27 @@ const dawInput = createDawInput({
   changed: (): void => { window.postMessage({ type: 'pipelineStatusUpdate', dawInput: dawInput.capture() }, window.location.origin); },
   failed: (reason: string): void => alert(`DAW input error: ${reason}`),
 });
+
+/**
+ * Takes the user's pick of what the sound input is captured for. An input that
+ * is on goes on in the new mode, the capture of the last one released first.
+ * @param picked The message's value.
+ */
+function pickAudioInputMode(picked: unknown): void {
+  if (!isAudioInputMode(picked)) {
+    console.warn(`Invalid value received for ${PICK_AUDIO_INPUT_MODE}:`, picked);
+    return;
+  }
+  const from = currentAudioInputMode();
+  const on = from === 'daw' ? dawInput.on() : isMicrophoneActive || (micPending !== null && !micPending.withdrawn);
+  setStringParam(AUDIO_INPUT_MODE_KEY, picked);
+  const to = currentAudioInputMode();
+  if (to === from) return;
+  if (from === 'voice') stopMicrophoneCapture();
+  dawInput.turn(on && to === 'daw');
+  if (on) pipelinesToggledByUser.add('microphone');
+  if (on && to === 'voice') void startMicrophoneCapture();
+}
 
 function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEntry>): Record<string, unknown> {
   console.log("Sanitizing and storing settings based on server payload.");
@@ -6512,6 +6539,10 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
     || mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)
     || agents.control(message)
     || midi.pick(message.type, message.value) || dawInput.pick(message.type, message.value)) return;
+  if (message.type === PICK_AUDIO_INPUT_MODE) {
+    pickAudioInputMode(message.value);
+    return;
+  }
   switch (message.type) {
     case 'machineButton':
       if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(`vm,${String(message.value)}`);
@@ -6870,6 +6901,11 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
           console.log("Shared mode: Microphone control blocked.");
           break;
         }
+        if (currentAudioInputMode() === 'daw') {
+          pipelinesToggledByUser.add('microphone');
+          dawInput.turn(desiredState);
+          break;
+        }
         if (!microphoneEnabled) {
           console.log("Microphone is disabled. Microphone pipeline control blocked.");
           break;
@@ -6931,6 +6967,8 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
       }
       if (context === 'input') {
         preferredInputDeviceId = deviceId;
+        setStringParam(AUDIO_INPUT_DEVICE_KEY, deviceId);
+        dawInput.restart();
         if (isMicrophoneActive) {
           stopMicrophoneCapture();
           setTimeout(startMicrophoneCapture, 150);
@@ -12379,9 +12417,10 @@ function setAudioSessionType(type: string): void {
  * on, the capture worklet, and the encode worker whose Opus frames go
  * straight onto the socket, so only encoded bytes cross the wire and the
  * server decodes in pcmflux. A track that ends (the device unplugged, its
- * permission taken back) stops the uplink. Only a device the user picked in the
- * dashboard is insisted on: the one used last gives way to the default one
- * (`lastInputDeviceId`). Blocked for shared viewers.
+ * permission taken back) stops the uplink. Only a device the user picked on
+ * this page is insisted on: the one used last (`lastInputDeviceId`) and the one
+ * picked on an earlier page give way to the default one. Blocked for shared
+ * viewers, and while the sound input is captured for a DAW (lib/audio-input-mode.ts).
  *
  * @param [askedByServer] The session asked rather than the user, so a refusal
  *   latches instead of raising a dialog.
@@ -12393,6 +12432,7 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
     postSidebarButtonUpdate();
     return;
   }
+  if (currentAudioInputMode() !== 'voice') return;
   // A request withdrawn is still open until the browser answers it, and holds up no other.
   if (isMicrophoneActive || (micPending && !micPending.withdrawn) || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     if (!isMicrophoneActive) isMicrophoneActive = false;
@@ -12414,9 +12454,10 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
   micPending = pending;
   try {
     setAudioSessionType('play-and-record');
-    const stream = await ask(preferredInputDeviceId ?? lastInputDeviceId).catch((e: unknown): Promise<MediaStream> => {
+    const remembered = lastInputDeviceId ?? getStringParam(AUDIO_INPUT_DEVICE_KEY, null);
+    const stream = await ask(preferredInputDeviceId ?? remembered).catch((e: unknown): Promise<MediaStream> => {
       // Not asked for as `ideal`: Chromium opens its default device over that.
-      if (pending.withdrawn || preferredInputDeviceId || !lastInputDeviceId || errorName(e) !== 'OverconstrainedError') throw e;
+      if (pending.withdrawn || preferredInputDeviceId || !remembered || errorName(e) !== 'OverconstrainedError') throw e;
       return ask(null);
     });
     if (pending.withdrawn) {

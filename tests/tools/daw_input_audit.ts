@@ -11,7 +11,8 @@
  * none on a page that is not to play it; what a prompt answered too late gave
  * let go of; and the setting turned off, until the user turns it on, where the
  * browser refuses, the device goes, or the session has no DAW input. The
- * browser's capture is a stand-in the checks step by hand.
+ * browser's capture is a stand-in the checks step by hand. Also which input
+ * modes a session offers a page, and which of them it is in (lib/audio-input-mode.ts).
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -60,11 +61,10 @@ Object.defineProperty(globalThis, 'navigator', {
 
 /** What the worklet of the capture made last was told. */
 let told: { type: string; line?: object | null; buffer?: number }[] = [];
-const worklet: { says: ((event: { data: { channels: number; frames: number } }) => void) | null } = { says: null };
+const worklet: { says: ((event: { data: { channels: number } }) => void) | null } = { says: null };
 const contexts: AudioContextOptions[] = [];
 Object.assign(globalThis, {
     window: { addEventListener: () => {} },
-    BaseAudioContext: class { get renderQuantumSize(): number { return 128; } },
     AudioContext: class {
         state = 'running';
         audioWorklet = { addModule: () => Promise.resolve() };
@@ -81,14 +81,17 @@ Object.assign(globalThis, {
 });
 
 const { createDawInput } = await import('../../web/selkies-web-core/lib/daw-capture.ts');
+const { audioInputMode, audioInputModes } = await import('../../web/selkies-web-core/lib/audio-input-mode.ts');
 
 const stored = new Map<string, string>();
 const lines: MessagePort[] = [];
 const reasons: string[] = [];
+let device: string | null = null;
 let closed = 0;
 let changes = 0;
 const page = (plays = (): boolean => true): ReturnType<typeof createDawInput> => createDawInput({
     plays,
+    device: () => device,
     connect: (line) => { lines.push(line); },
     readStored: (key) => stored.get(key) ?? null,
     store: (key, on) => { stored.set(key, String(on)); },
@@ -102,7 +105,7 @@ const page = (plays = (): boolean => true): ReturnType<typeof createDawInput> =>
 const settle = async (): Promise<void> => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 const settings = (value: boolean, locked = false, buffer = '128'): Record<string, ServerSettingEntry> => ({
     daw_input_enabled: { value, locked },
-    daw_input_buffer: { value: buffer, allowed: ['64', '128', '256'] },
+    daw_input_buffer_samples: { value: buffer, allowed: ['64', '128', '256'] },
 });
 const refuse = (name: string, message = 'no') => (): Promise<void> => Promise.reject(new DOMException(message, name));
 
@@ -116,26 +119,24 @@ await settle();
 const [first] = asked;
 check('the browser is asked once, for the sound as it is', asked.length === 1 && first.echoCancellation === false && first.noiseSuppression === false
     && first.autoGainControl === false && first.deviceId === undefined, asked);
-check('in a context at 48 kHz, in the block every browser has', contexts.at(-1)?.sampleRate === 48000 && !('renderSizeHint' in (contexts.at(-1) ?? {})), contexts);
+check('in a context at 48 kHz', contexts.at(-1)?.sampleRate === 48000, contexts);
 check('and what it gives is handed to the connection', lines.length === 1 && told.at(-1)?.type === 'line' && Boolean(told.at(-1)?.line));
-worklet.says?.({ data: { channels: 2, frames: 128 } });
-check('the page is told what is captured', JSON.stringify(daw.capture()) === '{"channels":2,"packet":128,"rate":44100}' && changes === 1, daw.capture());
+worklet.says?.({ data: { channels: 2 } });
+check('the page is told what is captured', JSON.stringify(daw.capture()) === '{"channels":2,"rate":44100}' && changes === 1, daw.capture());
 
-daw.pick('setDawInputBuffer', '256');
-check('a buffer picked is stored, and the capture goes on with it', stored.get('daw_input_buffer') === '256' && told.at(-1)?.buffer === 256 && asked.length === 1);
+daw.pick('setDawInputBufferSamples', '256');
+check('a buffer picked is stored, and the capture goes on with it', stored.get('daw_input_buffer_samples') === '256' && told.at(-1)?.buffer === 256 && asked.length === 1);
 daw.disconnected();
 check('with the connection gone the capture stays, and sends nowhere', captures() && told.at(-1)?.line === null);
 daw.resolve(settings(false));
 await settle();
 check('the next connection is handed it', asked.length === 1 && lines.length === 2 && told.some(({ buffer }) => buffer === 256));
 
-daw.pick('setDawInputDevice', 'card');
+device = 'card';
+daw.restart();
 await settle();
 check('another device is captured in place of the last, and insisted on', tracks[0].stopped && captures() && closed === 1
     && JSON.stringify(asked.at(-1)?.deviceId) === '{"exact":"card"}', asked.at(-1)?.deviceId);
-daw.pick('setDawInputPacket', '64');
-await settle();
-check('another packet size too', tracks[1].stopped && captures() && contexts.at(-1)?.renderSizeHint === 64, contexts.at(-1));
 
 tracks.at(-1)?.ended?.();
 check('a device that goes turns the setting off, and it is no pick of the user\'s', !daw.on() && daw.capture() === null && stored.get('daw_input_enabled') === 'true' && reasons.length === 0, reasons);
@@ -192,13 +193,23 @@ primary = false;
 daw.permitted();
 check('and gives the device back as it no longer is', !captures());
 
-stored.set('daw_input_buffer', '512');
+stored.set('daw_input_buffer_samples', '512');
 daw = page();
 daw.resolve(settings(true, false, '64'));
 await settle();
-daw.pick('setDawInputBuffer', 64);
-check('a buffer the server does not allow gives way to its own', !told.some(({ buffer }) => buffer !== undefined) && stored.get('daw_input_buffer') === '512');
+daw.pick('setDawInputBufferSamples', 64);
+check('a buffer the server does not allow gives way to its own', !told.some(({ buffer }) => buffer !== undefined) && stored.get('daw_input_buffer_samples') === '512');
 daw.close();
+
+const offered = (voice: ServerSettingEntry, input?: ServerSettingEntry, carries = true, audio = true): string =>
+    audioInputModes({ microphone_enabled: voice, audio_enabled: { value: audio }, ...(input ? { daw_input_enabled: input } : {}) }, carries).join();
+const [free, off, on] = [{ value: false, locked: false }, { value: false, locked: true }, { value: true, locked: false }];
+check('a session offers each mode it does not lock off, voice first', offered(free, free) === 'voice,daw' && offered(off, on) === 'daw' && offered(free, off) === 'voice' && offered(off, off) === '');
+check('a microphone locked off takes a DAW input along that nobody turned on', offered(off, free) === '');
+check('and no DAW input from an older server, without audio, or on a page that does not carry it',
+    offered(free) === 'voice' && offered(free, free, true, false) === 'voice' && offered(free, free, false) === 'voice' && audioInputModes(null, true).join() === 'voice');
+check('a page is in the mode picked while it is offered', audioInputMode('daw', ['voice', 'daw']) === 'daw' && audioInputMode('daw', ['voice']) === 'voice'
+    && audioInputMode(null, ['voice', 'daw']) === 'voice' && audioInputMode('voice', ['daw']) === 'daw' && audioInputMode('other', []) === 'voice');
 
 for (const line of lines) line.close();
 console.log(`[daw-input] ${failed ? `${failed} failed` : 'all passed'}`);

@@ -147,7 +147,8 @@
   session was given `/dev/snd/seq`, a port of the host kernel's sequencer, which every account and container given
   that device sees and can read. Nothing the session or another reader of the sequencer sends reaches the client's
   devices.
-- The DAW input, which is what a client plays or sings (`daw_input_enabled`, off by default; `audio/daw.rs`,
+- The DAW input, which is what a client plays or sings (`daw_input_enabled`, off by default, and refused where the
+  microphone is locked off and nobody turned it on; `audio/daw.rs`,
   `crates/pcmflux/src/daw`): the `0x0A` frame of the WebSocket, for whoever may feed the microphone, is raw
   sound (1 to 32 channels, at most 2048 frames a packet, checked before anything is kept of it) for one
   PipeWire source of the session, which records nothing and sends nothing back. A packet names nothing, a session has

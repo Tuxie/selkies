@@ -118,7 +118,7 @@ capture.block(640, 2, 128, () => 0);
 check('a buffer picked goes out with the next message', hex(capture.sent[3]) === expected(false, 4096, 640, 2, silence));
 capture.block(768, 1, 128, () => 0);
 check('other channels are a beginning, which the page is told of', hex(capture.sent[4]) === expected(true, 4096, 768, 1, silence.slice(128))
-    && JSON.stringify(capture.said) === '[{"channels":2,"frames":128},{"channels":1,"frames":128}]', capture.said);
+    && JSON.stringify(capture.said) === '[{"channels":2},{"channels":1}]', capture.said);
 check('a block with no channels is none', capture.block(896, 0, 128) && capture.sent.length === 5);
 capture.tell({ type: 'line', line: null });
 capture.block(1024, 1, 128, () => 0);

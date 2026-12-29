@@ -57,11 +57,6 @@ declare global {
     setSinkId(sinkId: string): Promise<void>;
   }
 
-  interface AudioContextOptions {
-    /** The block the context renders in, in samples, where the engine lets a page choose. */
-    renderSizeHint?: number | 'default' | 'hardware';
-  }
-
   interface MediaTrackConstraintSet {
     /** The capture's own delay in seconds, where the engine lets a page ask for one. */
     latency?: ConstrainDouble;

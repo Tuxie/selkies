@@ -146,7 +146,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "daw_input_enabled",
         kind: Kind::Bool,
         default: "False",
-        help: "Take what the client plays or sings from its sound card into the session for a DAW, uncompressed and with the least delay there can be, beside the microphone and apart from it. It becomes a PipeWire source, \"Selkies DAW Input\", with a physical JACK port for each channel, up to 32, each taking about 1.5 Mbit/s. Needs PipeWire 1.4 or later in the session, and WebSockets or WebTransport. The browser asks its user first. Clients may override per user unless the value is locked.",
+        help: "Take what the client plays or sings from its sound card into the session for a DAW, uncompressed and with the least delay there can be. The dashboard's Input Mode then has DAW beside Voice, one of them in use at a time. It becomes a PipeWire source, \"Selkies DAW Input\", with a physical JACK port for each channel, up to 32, each taking about 1.5 Mbit/s. Needs PipeWire 1.4 or later in the session, and WebSockets or WebTransport. The browser asks its user first. False leaves it to the user to turn on, true has a page in that mode capture as it connects, and a false that is locked takes the mode away, as does a microphone_enabled that is false and locked unless this is true.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -157,7 +157,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
-        name: "daw_input_buffer",
+        name: "daw_input_buffer_samples",
         kind: Kind::Enum,
         default: "128",
         help: "How many samples of the DAW input, at 48 kHz, are held back at the least against packets that come late, and where the dashboard's Input Jitter Buffer slider starts: 48 samples are a millisecond. A small one gives less delay, for a client and a network that keep time. The session holds more where packets come later than that, and less again once they no longer do, but the first late one is heard as a gap. It comes on top of the packet's own length and the PipeWire buffer. A page can pick another; a single value fixes it and hides the slider.",

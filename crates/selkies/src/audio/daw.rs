@@ -30,7 +30,7 @@ use super::ClientId;
 use crate::settings::settings;
 
 /// How long a source that could not be opened, or was lost, waits before a packet opens another.
-const RETRY: Duration = Duration::from_secs(5);
+const RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// What became of one packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,11 +88,14 @@ pub struct DawInput {
 }
 
 impl DawInput {
-    /// The DAW input as the settings have it. A source is published once somebody plays.
+    /// The DAW input as the settings have it: where nobody turned it on, a microphone locked off
+    /// takes it along. A source is published once somebody plays.
     pub fn from_settings() -> Arc<DawInput> {
         let s = settings();
         let input = s.daw_input_enabled();
-        let mut enabled = s.audio_enabled().on && (input.on || !input.locked);
+        let microphone = s.microphone_enabled();
+        let mut enabled = s.audio_enabled().on
+            && (input.on || !(input.locked || (microphone.locked && !microphone.on)));
         if enabled && let Err(reason) = DawSource::supported() {
             enabled = false;
             if input.on {
@@ -159,7 +162,7 @@ impl DawInput {
             }
             Err(reason) => {
                 warn!(target: "audio", "The DAW input could not be published: {reason}.");
-                Slot::Empty(Some(Instant::now() + RETRY))
+                Slot::Empty(Some(Instant::now() + RETRY_DELAY))
             }
         };
         self.state.lock().slot = slot;
